@@ -3,6 +3,8 @@ package rpc
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
+	"strconv"
 	"strings"
 
 	"github.com/hxc1818/margeleT_Server/pkg/mtproto/session"
@@ -236,28 +238,85 @@ func (r *Router) accountSetPrivacy(_ context.Context, sc *session.SessionContext
 	}, nil
 }
 
-func (r *Router) accountGetContentSettings(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	return &tl.AccountContentSettings{SensitiveEnabled: true, SensitiveCanChange: true}, nil
+func (r *Router) accountGetContentSettings(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	sens := true
+	if sc.UserID > 0 {
+		var saved bool
+		if ok, _ := r.store.GetKV(ctx, sc.UserID, "account", "sensitive_enabled", &saved); ok {
+			sens = saved
+		}
+	}
+	return &tl.AccountContentSettings{SensitiveEnabled: sens, SensitiveCanChange: true}, nil
 }
 
-func (r *Router) accountGetGlobalPrivacySettings(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	return &tl.GlobalPrivacySettings{}, nil
+func (r *Router) accountGetGlobalPrivacySettings(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	var gps tl.GlobalPrivacySettings
+	if sc.UserID > 0 {
+		_, _ = r.store.GetKV(ctx, sc.UserID, "account", "global_privacy", &gps)
+	}
+	return &gps, nil
 }
 
-func (r *Router) accountGetContactSignUpNotification(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	return tl.FromBool(false), nil
+func (r *Router) accountGetContactSignUpNotification(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	var silent bool
+	if sc.UserID > 0 {
+		_, _ = r.store.GetKV(ctx, sc.UserID, "account", "contact_signup_silent", &silent)
+	}
+	return tl.FromBool(silent), nil
 }
 
-func (r *Router) accountGetAccountTTL(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	return &tl.AccountDaysTTL{Days: 180}, nil
+func (r *Router) accountGetAccountTTL(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	days := int32(180)
+	if sc.UserID > 0 {
+		var saved int32
+		if ok, _ := r.store.GetKV(ctx, sc.UserID, "account", "ttl_days", &saved); ok && saved > 0 {
+			days = saved
+		}
+	}
+	return &tl.AccountDaysTTL{Days: days}, nil
 }
 
-func (r *Router) accountGetThemes(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	return &tl.AccountThemes{Hash: 1}, nil
+func (r *Router) accountGetThemes(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	var themes []tl.ThemeClass
+	if sc.UserID > 0 {
+		kvs, _ := r.store.ListKV(ctx, sc.UserID, "themes")
+		for _, raw := range kvs {
+			var t struct {
+				ID    int64  `json:"id"`
+				Slug  string `json:"slug"`
+				Title string `json:"title"`
+			}
+			if json.Unmarshal(raw, &t) == nil && t.Slug != "" {
+				themes = append(themes, &tl.Theme{Creator: true, Id: t.ID, Slug: t.Slug, Title: t.Title})
+			}
+		}
+	}
+	return &tl.AccountThemes{Hash: int64(len(themes) + 1), Themes: themes}, nil
 }
 
-func (r *Router) accountGetWallPapers(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	return &tl.AccountWallPapers{Hash: 1}, nil
+func (r *Router) accountGetWallPapers(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	var wps []tl.WallPaperClass
+	if sc.UserID > 0 {
+		kvs, _ := r.store.ListKV(ctx, sc.UserID, "wallpapers")
+		for _, raw := range kvs {
+			var w struct {
+				ID         int64  `json:"id"`
+				AccessHash int64  `json:"access_hash"`
+				Slug       string `json:"slug"`
+				FileID     int64  `json:"file_id"`
+			}
+			if json.Unmarshal(raw, &w) == nil && w.Slug != "" {
+				if w.FileID != 0 {
+					if f, _ := r.store.GetFileByID(ctx, w.FileID); f != nil {
+						wps = append(wps, &tl.WallPaper{Id: w.ID, Creator: true, AccessHash: w.AccessHash, Slug: w.Slug, Document: fileRowToDocument(f)})
+						continue
+					}
+				}
+				wps = append(wps, &tl.WallPaperNoFile{Id: w.ID, Settings: &tl.WallPaperSettings{}})
+			}
+		}
+	}
+	return &tl.AccountWallPapers{Hash: int64(len(wps) + 1), Wallpapers: wps}, nil
 }
 
 func (r *Router) accountGetDefaultEmojis(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
@@ -268,33 +327,81 @@ func (r *Router) accountGetEmojiStatuses(_ context.Context, _ *session.SessionCo
 	return &tl.AccountEmojiStatuses{Hash: 1}, nil
 }
 
-func (r *Router) accountGetSavedRingtones(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	return &tl.AccountSavedRingtones{Hash: 1}, nil
+func (r *Router) accountGetSavedRingtones(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	var docs []tl.DocumentClass
+	if sc.UserID > 0 {
+		kvs, _ := r.store.ListKV(ctx, sc.UserID, "ringtones")
+		for k := range kvs {
+			if id, err := strconv.ParseInt(k, 10, 64); err == nil && id != 0 {
+				if f, _ := r.store.GetFileByID(ctx, id); f != nil {
+					docs = append(docs, fileRowToDocument(f))
+				}
+			}
+		}
+	}
+	return &tl.AccountSavedRingtones{Hash: int64(len(docs) + 1), Ringtones: docs}, nil
 }
 
-func (r *Router) accountGetAutoDownloadSettings(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	def := &tl.AutoDownloadSettings{
-		PhotoSizeMax:                  10485760,
-		VideoSizeMax:                  52428800,
-		FileSizeMax:                   52428800,
-		VideoUploadMaxbitrate:         100,
-		SmallQueueActiveOperationsMax: 5,
-		LargeQueueActiveOperationsMax: 2,
+func (r *Router) accountGetAutoDownloadSettings(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	def := func() *tl.AutoDownloadSettings {
+		return &tl.AutoDownloadSettings{
+			PhotoSizeMax:                  10485760,
+			VideoSizeMax:                  52428800,
+			FileSizeMax:                   52428800,
+			VideoUploadMaxbitrate:         100,
+			SmallQueueActiveOperationsMax: 5,
+			LargeQueueActiveOperationsMax: 2,
+		}
 	}
-	return &tl.AccountAutoDownloadSettings{Low: def, Medium: def, High: def}, nil
+	low, med, high := def(), def(), def()
+	if sc.UserID > 0 {
+		var s tl.AutoDownloadSettings
+		if ok, _ := r.store.GetKV(ctx, sc.UserID, "account", "autodownload_low", &s); ok {
+			cp := s
+			low = &cp
+		}
+		var sm tl.AutoDownloadSettings
+		if ok, _ := r.store.GetKV(ctx, sc.UserID, "account", "autodownload_med", &sm); ok {
+			cp := sm
+			med = &cp
+		}
+		var sh tl.AutoDownloadSettings
+		if ok, _ := r.store.GetKV(ctx, sc.UserID, "account", "autodownload_high", &sh); ok {
+			cp := sh
+			high = &cp
+		}
+	}
+	return &tl.AccountAutoDownloadSettings{Low: low, Medium: med, High: high}, nil
 }
 
 func (r *Router) accountGetChatThemes(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
 	return &tl.AccountChatThemes{Hash: 1}, nil
 }
 
-func (r *Router) accountGetReactionsNotifySettings(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+func (r *Router) accountGetReactionsNotifySettings(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	show := true
+	if sc.UserID > 0 {
+		var saved bool
+		if ok, _ := r.store.GetKV(ctx, sc.UserID, "account", "reactions_show_previews", &saved); ok {
+			show = saved
+		}
+	}
 	return &tl.ReactionsNotifySettings{
 		Sound:        &tl.NotificationSoundDefault{},
-		ShowPreviews: tl.FromBool(true),
+		ShowPreviews: tl.FromBool(show),
 	}, nil
 }
 
-func (r *Router) accountGetPasskeys(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	return &tl.AccountPasskeys{}, nil
+func (r *Router) accountGetPasskeys(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	var list []tl.PasskeyClass
+	if sc.UserID > 0 {
+		kvs, _ := r.store.ListKV(ctx, sc.UserID, "passkeys")
+		for _, raw := range kvs {
+			var p tl.Passkey
+			if json.Unmarshal(raw, &p) == nil && p.Id != "" {
+				list = append(list, &p)
+			}
+		}
+	}
+	return &tl.AccountPasskeys{Passkeys: list}, nil
 }

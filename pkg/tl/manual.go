@@ -9,10 +9,11 @@ import (
 
 // ManualConstructors holds MTProto core container constructors parsed manually.
 var ManualConstructors = map[uint32]func() Object{
-	MsgContainerID: func() Object { return &MsgContainer{} },
-	MsgCopyID:      func() Object { return &MsgCopy{} },
-	GzipPackedID:   func() Object { return &GzipPacked{} },
-	RPCResultID:    func() Object { return &RPCResult{} },
+	MsgContainerID:      func() Object { return &MsgContainer{} },
+	MsgCopyID:           func() Object { return &MsgCopy{} },
+	GzipPackedID:        func() Object { return &GzipPacked{} },
+	RPCResultID:         func() Object { return &RPCResult{} },
+	VectorConstructorID: func() Object { return &VectorObject[Object]{} },
 }
 
 // ContainerMessage is a bare `message msg_id:long seqno:int bytes:int body:Object` item.

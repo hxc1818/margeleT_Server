@@ -1090,4 +1090,297 @@ func TestMTProtoEndToEnd(t *testing.T) {
 	if sendJSON["ok"] != true {
 		t.Fatalf("HTTP Bot API sendMessage not ok: %+v", sendJSON)
 	}
+
+	// 11. Stage E Deep State Round-Trips
+	e2eBobPeer := &tl.InputPeerUser{UserId: bob.Id, AccessHash: *bob.AccessHash}
+	e2eAlicePeer := &tl.InputPeerUser{UserId: alice.Id, AccessHash: *alice.AccessHash}
+
+	// 11a. Polls: create, vote, verify results & voter list, add & delete answer
+	pollMsgObj, err := cliA.Invoke(&tl.MessagesSendMediaRequest{
+		Peer: e2eBobPeer,
+		Media: &tl.InputMediaPoll{
+			Poll: &tl.Poll{
+				PublicVoters: true,
+				Question:     &tl.TextWithEntities{Text: "Best protocol?"},
+				Answers: []tl.PollAnswerClass{
+					&tl.PollAnswer{Text: &tl.TextWithEntities{Text: "MTProto"}, Option: []byte("a")},
+					&tl.PollAnswer{Text: &tl.TextWithEntities{Text: "HTTP"}, Option: []byte("b")},
+				},
+			},
+		},
+		RandomId: 90101,
+	})
+	if err != nil {
+		t.Fatalf("messages.sendMedia(poll): %v", err)
+	}
+	var pollMsgID int32
+	for _, u := range pollMsgObj.(*tl.Updates).Updates {
+		if um, ok := u.(*tl.UpdateMessageID); ok {
+			pollMsgID = um.Id
+			break
+		}
+	}
+	if pollMsgID == 0 {
+		t.Fatalf("missing poll msg_id in %+v", pollMsgObj)
+	}
+	if _, err := cliA.Invoke(&tl.MessagesSendVoteRequest{
+		Peer:    e2eBobPeer,
+		MsgId:   pollMsgID,
+		Options: [][]byte{[]byte("a")},
+	}); err != nil {
+		t.Fatalf("messages.sendVote: %v", err)
+	}
+	pollResObj, err := cliA.Invoke(&tl.MessagesGetPollResultsRequest{Peer: e2eBobPeer, MsgId: pollMsgID})
+	if err != nil {
+		t.Fatalf("messages.getPollResults: %v", err)
+	}
+	ump := pollResObj.(*tl.Updates).Updates[0].(*tl.UpdateMessagePoll)
+	res := ump.Results.(*tl.PollResults)
+	if res.TotalVoters == nil || *res.TotalVoters != 1 {
+		t.Fatalf("expected TotalVoters=1, got %+v", res.TotalVoters)
+	}
+	votesObj, err := cliA.Invoke(&tl.MessagesGetPollVotesRequest{Peer: e2eBobPeer, Id: pollMsgID, Limit: 10})
+	if err != nil {
+		t.Fatalf("messages.getPollVotes: %v", err)
+	}
+	if votesObj.(*tl.MessagesVotesList).Count != 1 {
+		t.Fatalf("expected 1 poll vote row, got %+v", votesObj)
+	}
+	if _, err := cliA.Invoke(&tl.MessagesAddPollAnswerRequest{
+		Peer:   e2eBobPeer,
+		MsgId:  pollMsgID,
+		Answer: &tl.InputPollAnswer{Text: &tl.TextWithEntities{Text: "QUIC"}},
+	}); err != nil {
+		t.Fatalf("messages.addPollAnswer: %v", err)
+	}
+	if _, err := cliA.Invoke(&tl.MessagesDeletePollAnswerRequest{
+		Peer:   e2eBobPeer,
+		MsgId:  pollMsgID,
+		Option: []byte("b"),
+	}); err != nil {
+		t.Fatalf("messages.deletePollAnswer: %v", err)
+	}
+
+	// 11b. Scheduled messages: schedule in future, inspect scheduled history, send now + due scheduler delivery
+	schedAt := int32(time.Now().Unix()) + 60
+	schedObj, err := cliA.Invoke(&tl.MessagesSendMessageRequest{
+		Peer:         e2eBobPeer,
+		Message:      "Future Scheduled Msg",
+		RandomId:     90201,
+		ScheduleDate: &schedAt,
+	})
+	if err != nil {
+		t.Fatalf("messages.sendMessage(scheduled): %v", err)
+	}
+	schedID := schedObj.(*tl.Updates).Updates[0].(*tl.UpdateNewScheduledMessage).Message.(*tl.Message).Id
+	schedHistObj, err := cliA.Invoke(&tl.MessagesGetScheduledHistoryRequest{Peer: e2eBobPeer})
+	if err != nil {
+		t.Fatalf("messages.getScheduledHistory: %v", err)
+	}
+	if len(schedHistObj.(*tl.MessagesMessages).Messages) != 1 {
+		t.Fatalf("expected 1 scheduled message, got %d", len(schedHistObj.(*tl.MessagesMessages).Messages))
+	}
+	if _, err := cliA.Invoke(&tl.MessagesSendScheduledMessagesRequest{Peer: e2eBobPeer, Id: []int32{schedID}}); err != nil {
+		t.Fatalf("messages.sendScheduledMessages: %v", err)
+	}
+	if _, err := st.SaveScheduledMessage(ctx, alice.Id, store.PeerTypeUser, bob.Id, "Due Auto Delivery!", time.Now().Add(-2*time.Second)); err != nil {
+		t.Fatalf("SaveScheduledMessage due: %v", err)
+	}
+	router.ProcessDueScheduledMessages(ctx)
+	bobHistObj, err := cliB.Invoke(&tl.MessagesGetHistoryRequest{Peer: e2eAlicePeer, Limit: 20})
+	if err != nil {
+		t.Fatalf("bob getHistory after scheduler: %v", err)
+	}
+	foundDue := false
+	for _, m := range bobHistObj.(*tl.MessagesMessages).Messages {
+		if msg, ok := m.(*tl.Message); ok && msg.Message == "Due Auto Delivery!" {
+			foundDue = true
+			break
+		}
+	}
+	if !foundDue {
+		t.Fatalf("expected due scheduled message delivered to Bob history")
+	}
+
+	// 11c. Quick Replies, Fact Check, Todo, and Real Local OpenGraph WebPage Fetch
+	if _, err := cliA.Invoke(&tl.MessagesEditQuickReplyShortcutRequest{ShortcutId: 7, Shortcut: "welcome"}); err != nil {
+		t.Fatalf("messages.editQuickReplyShortcut: %v", err)
+	}
+	qrObj, err := cliA.Invoke(&tl.MessagesGetQuickRepliesRequest{})
+	if err != nil {
+		t.Fatalf("messages.getQuickReplies: %v", err)
+	}
+	if len(qrObj.(*tl.MessagesQuickReplies).QuickReplies) == 0 {
+		t.Fatalf("expected persisted quick reply")
+	}
+	if _, err := cliA.Invoke(&tl.MessagesEditFactCheckRequest{
+		Peer:  e2eBobPeer,
+		MsgId: pollMsgID,
+		Text:  &tl.TextWithEntities{Text: "Verified on localhost"},
+	}); err != nil {
+		t.Fatalf("messages.editFactCheck: %v", err)
+	}
+	fcObj, err := cliA.Invoke(&tl.MessagesGetFactCheckRequest{Peer: e2eBobPeer, MsgId: []int32{pollMsgID}})
+	if err != nil {
+		t.Fatalf("messages.getFactCheck: %v", err)
+	}
+	fcVec := fcObj.(*tl.VectorObject[tl.Object])
+	if len(fcVec.Items) != 1 || fcVec.Items[0].(*tl.FactCheck).Text.(*tl.TextWithEntities).Text != "Verified on localhost" {
+		t.Fatalf("unexpected fact check response: %+v", fcVec)
+	}
+	if _, err := cliA.Invoke(&tl.MessagesAppendTodoListRequest{
+		Peer:  e2eBobPeer,
+		MsgId: pollMsgID,
+		List:  []tl.TodoItemClass{&tl.TodoItem{Id: 1, Title: &tl.TextWithEntities{Text: "Ship client builds"}}},
+	}); err != nil {
+		t.Fatalf("messages.appendTodoList: %v", err)
+	}
+	if _, err := cliA.Invoke(&tl.MessagesToggleTodoCompletedRequest{
+		Peer:      e2eBobPeer,
+		MsgId:     pollMsgID,
+		Completed: []int32{1},
+	}); err != nil {
+		t.Fatalf("messages.toggleTodoCompleted: %v", err)
+	}
+	ogSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, `<!doctype html><html><head>
+			<meta property="og:site_name" content="MargeleT Test"/>
+			<meta property="og:title" content="Live OG Preview"/>
+			<meta property="og:description" content="Real HTTP OpenGraph parse"/>
+		</head><body>ok</body></html>`)
+	}))
+	defer ogSrv.Close()
+	wpObj, err := cliA.Invoke(&tl.MessagesGetWebPageRequest{Url: ogSrv.URL})
+	if err != nil {
+		t.Fatalf("messages.getWebPage: %v", err)
+	}
+	wp := wpObj.(*tl.MessagesWebPage).Webpage.(*tl.WebPage)
+	if wp.Title == nil || *wp.Title != "Live OG Preview" || wp.SiteName == nil || *wp.SiteName != "MargeleT Test" {
+		t.Fatalf("unexpected OpenGraph webpage: %+v", wp)
+	}
+
+	// 11d. Star Gifts Lifecycle (send -> list -> save -> upgrade -> collection -> convert) & Premium Boosts
+	giftCatalog, _ := cliA.Invoke(&tl.PaymentsGetStarGiftsRequest{Hash: 0})
+	giftID := giftCatalog.(*tl.PaymentsStarGifts).Gifts[0].(*tl.StarGift).Id
+	sendGiftObj, err := cliA.Invoke(&tl.PaymentsSendStarsFormRequest{
+		FormId: 2,
+		Invoice: &tl.InputInvoiceStarGift{
+			Peer:    e2eBobPeer,
+			GiftId:  giftID,
+			Message: &tl.TextWithEntities{Text: "Congrats!"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("payments.sendStarsForm(starGift): %v", err)
+	}
+	sentGiftID := int64(sendGiftObj.(*tl.PaymentsPaymentResult).Updates.(*tl.Updates).Updates[0].(*tl.UpdateMessageID).Id)
+	savedGiftsObj, err := cliB.Invoke(&tl.PaymentsGetSavedStarGiftsRequest{Peer: &tl.InputPeerSelf{}, Limit: 10})
+	if err != nil {
+		t.Fatalf("payments.getSavedStarGifts: %v", err)
+	}
+	if savedGiftsObj.(*tl.PaymentsSavedStarGifts).Count < 1 {
+		t.Fatalf("expected Bob to have received >=1 Star Gift")
+	}
+	if _, err := cliB.Invoke(&tl.PaymentsSaveStarGiftRequest{Stargift: &tl.InputSavedStarGiftUser{MsgId: int32(sentGiftID)}}); err != nil {
+		t.Fatalf("payments.saveStarGift: %v", err)
+	}
+	if _, err := cliB.Invoke(&tl.PaymentsUpgradeStarGiftRequest{Stargift: &tl.InputSavedStarGiftUser{MsgId: int32(sentGiftID)}}); err != nil {
+		t.Fatalf("payments.upgradeStarGift: %v", err)
+	}
+	colObj, err := cliB.Invoke(&tl.PaymentsCreateStarGiftCollectionRequest{
+		Peer:     &tl.InputPeerSelf{},
+		Title:    "Rare",
+		Stargift: []tl.InputSavedStarGiftClass{&tl.InputSavedStarGiftUser{MsgId: int32(sentGiftID)}},
+	})
+	if err != nil {
+		t.Fatalf("payments.createStarGiftCollection: %v", err)
+	}
+	if colObj.(*tl.StarGiftCollection).Title != "Rare" {
+		t.Fatalf("unexpected gift collection: %+v", colObj)
+	}
+	if _, err := cliB.Invoke(&tl.PaymentsConvertStarGiftRequest{Stargift: &tl.InputSavedStarGiftUser{MsgId: int32(sentGiftID)}}); err != nil {
+		t.Fatalf("payments.convertStarGift: %v", err)
+	}
+
+	chPeer := &tl.InputPeerChannel{ChannelId: ch.Id, AccessHash: *ch.AccessHash}
+	if _, err := cliA.Invoke(&tl.PremiumApplyBoostRequest{Peer: chPeer, Slots: &[]int32{1}}); err != nil {
+		t.Fatalf("premium.applyBoost: %v", err)
+	}
+	myBoostsObj, err := cliA.Invoke(&tl.PremiumGetMyBoostsRequest{})
+	if err != nil {
+		t.Fatalf("premium.getMyBoosts: %v", err)
+	}
+	if len(myBoostsObj.(*tl.PremiumMyBoosts).MyBoosts) == 0 {
+		t.Fatalf("expected active boost in getMyBoosts")
+	}
+	statusObj, err := cliA.Invoke(&tl.PremiumGetBoostsStatusRequest{Peer: chPeer})
+	if err != nil {
+		t.Fatalf("premium.getBoostsStatus: %v", err)
+	}
+	if statusObj.(*tl.PremiumBoostsStatus).Boosts < 1 {
+		t.Fatalf("expected >=1 boost on channel, got %+v", statusObj)
+	}
+
+	// 11e. Wallet user-to-user transfer, staking, TonConnect lifecycle
+	bobWBeforeObj, _ := cliB.Invoke(&tl.WalletGetStateRequest{})
+	bobWBefore := bobWBeforeObj.(*tl.WalletState).Balance
+	amtBuf := make([]byte, 8)
+	binary.BigEndian.PutUint64(amtBuf, 250000000)
+	if _, err := cliA.Invoke(&tl.WalletSendTransferRequest{
+		DataNormal: amtBuf,
+		UserId:     &tl.InputUser{UserId: bob.Id, AccessHash: *bob.AccessHash},
+		RandomId:   90301,
+	}); err != nil {
+		t.Fatalf("wallet.sendTransfer: %v", err)
+	}
+	bobWAfterObj, _ := cliB.Invoke(&tl.WalletGetStateRequest{})
+	bobWAfter := bobWAfterObj.(*tl.WalletState).Balance
+	if bobWAfter != bobWBefore+250000000 {
+		t.Fatalf("expected Bob TON balance %d -> %d, got %d", bobWBefore, bobWBefore+250000000, bobWAfter)
+	}
+	if _, err := cliA.Invoke(&tl.WalletStakeRequest{Amount: 500000000}); err != nil {
+		t.Fatalf("wallet.stake: %v", err)
+	}
+	stakeObj, err := cliA.Invoke(&tl.WalletGetStakingInfoRequest{})
+	if err != nil {
+		t.Fatalf("wallet.getStakingInfo: %v", err)
+	}
+	if stakeObj.(*tl.WalletStakingInfo).Staked < 500000000 {
+		t.Fatalf("expected staked >= 500000000, got %+v", stakeObj)
+	}
+	tcSessObj, err := cliA.Invoke(&tl.WalletTonConnectCreateSessionRequest{DappClientId: "dapp-1", ManifestUrl: "https://example.com/manifest.json"})
+	if err != nil {
+		t.Fatalf("wallet.tonConnectCreateSession: %v", err)
+	}
+	tcID := tcSessObj.(*tl.TonConnectSession).Id
+	tcListObj, _ := cliA.Invoke(&tl.WalletTonConnectGetSessionsRequest{})
+	if len(tcListObj.(*tl.WalletTonConnectSessions).Sessions) == 0 {
+		t.Fatalf("expected saved TonConnect session")
+	}
+	if _, err := cliA.Invoke(&tl.WalletTonConnectCloseSessionRequest{SessionId: tcID}); err != nil {
+		t.Fatalf("wallet.tonConnectCloseSession: %v", err)
+	}
+
+	// 11f. Account settings persistence round-trip
+	if _, err := cliA.Invoke(&tl.AccountSetContactSignUpNotificationRequest{Silent: &tl.BoolTrue{}}); err != nil {
+		t.Fatalf("account.setContactSignUpNotification: %v", err)
+	}
+	csnObj, err := cliA.Invoke(&tl.AccountGetContactSignUpNotificationRequest{})
+	if err != nil {
+		t.Fatalf("account.getContactSignUpNotification: %v", err)
+	}
+	if !tl.IsTrue(csnObj.(tl.BoolClass)) {
+		t.Fatalf("expected ContactSignUpNotification=true after save")
+	}
+	if _, err := cliA.Invoke(&tl.AccountSetAccountTTLRequest{Ttl: &tl.AccountDaysTTL{Days: 90}}); err != nil {
+		t.Fatalf("account.setAccountTTL: %v", err)
+	}
+	ttlObj, err := cliA.Invoke(&tl.AccountGetAccountTTLRequest{})
+	if err != nil {
+		t.Fatalf("account.getAccountTTL: %v", err)
+	}
+	if ttlObj.(*tl.AccountDaysTTL).Days != 90 {
+		t.Fatalf("expected AccountTTL=90, got %+v", ttlObj)
+	}
 }

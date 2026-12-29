@@ -2,6 +2,9 @@ package rpc
 
 import (
 	"context"
+	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/hxc1818/margeleT_Server/internal/store"
@@ -15,14 +18,11 @@ func (r *Router) registerPayments() {
 		&tl.PaymentsClearSavedInfoRequest{},
 		&tl.PaymentsChangeStarsSubscriptionRequest{},
 		&tl.PaymentsFulfillStarsSubscriptionRequest{},
-		&tl.PaymentsSaveStarGiftRequest{},
-		&tl.PaymentsConvertStarGiftRequest{},
 		&tl.PaymentsBotCancelStarsSubscriptionRequest{},
 		&tl.PaymentsToggleChatStarGiftNotificationsRequest{},
 		&tl.PaymentsToggleStarGiftsPinnedToTopRequest{},
 		&tl.PaymentsCanPurchaseStoreRequest{},
 		&tl.PaymentsReorderStarGiftCollectionsRequest{},
-		&tl.PaymentsDeleteStarGiftCollectionRequest{},
 		&tl.PaymentsWithdrawStarGiftRequest{},
 		&tl.PaymentsDisplayStarGiftRequest{},
 		&tl.PaymentsDeleteStarGiftRequest{},
@@ -30,6 +30,9 @@ func (r *Router) registerPayments() {
 	} {
 		r.register(fn, r.paymentsBoolOK)
 	}
+	r.register(&tl.PaymentsSaveStarGiftRequest{}, r.paymentsSaveStarGift)
+	r.register(&tl.PaymentsConvertStarGiftRequest{}, r.paymentsConvertStarGift)
+	r.register(&tl.PaymentsDeleteStarGiftCollectionRequest{}, r.paymentsDeleteStarGiftCollection)
 
 	// Updates handlers
 	for _, fn := range []tl.Function{
@@ -38,9 +41,6 @@ func (r *Router) registerPayments() {
 		&tl.PaymentsApplyGiftCodeRequest{},
 		&tl.PaymentsLaunchPrepaidGiveawayRequest{},
 		&tl.PaymentsRefundStarsChargeRequest{},
-		&tl.PaymentsUpgradeStarGiftRequest{},
-		&tl.PaymentsTransferStarGiftRequest{},
-		&tl.PaymentsUpdateStarGiftPriceRequest{},
 		&tl.PaymentsResolveStarGiftOfferRequest{},
 		&tl.PaymentsSendStarGiftOfferRequest{},
 		&tl.PaymentsCraftStarGiftRequest{},
@@ -48,6 +48,9 @@ func (r *Router) registerPayments() {
 	} {
 		r.register(fn, r.paymentsEmptyUpdates)
 	}
+	r.register(&tl.PaymentsUpgradeStarGiftRequest{}, r.paymentsUpgradeStarGift)
+	r.register(&tl.PaymentsTransferStarGiftRequest{}, r.paymentsTransferStarGift)
+	r.register(&tl.PaymentsUpdateStarGiftPriceRequest{}, r.paymentsUpdateStarGiftPrice)
 
 	// Core Payment Forms, Receipts & Stars Ledger
 	r.register(&tl.PaymentsGetPaymentFormRequest{}, r.paymentsGetPaymentForm)
@@ -116,7 +119,7 @@ func (r *Router) registerPayments() {
 	// Premium Boosts (5)
 	r.register(&tl.PremiumGetBoostsListRequest{}, r.premiumGetBoostsList)
 	r.register(&tl.PremiumGetMyBoostsRequest{}, r.premiumGetMyBoosts)
-	r.register(&tl.PremiumApplyBoostRequest{}, r.premiumGetMyBoosts)
+	r.register(&tl.PremiumApplyBoostRequest{}, r.premiumApplyBoost)
 	r.register(&tl.PremiumGetBoostsStatusRequest{}, r.premiumGetBoostsStatus)
 	r.register(&tl.PremiumGetUserBoostsRequest{}, r.premiumGetBoostsList)
 }
@@ -178,13 +181,35 @@ func (r *Router) paymentsValidateRequestedInfo(_ context.Context, sc *session.Se
 	return &tl.PaymentsValidatedRequestedInfo{}, nil
 }
 
-func (r *Router) paymentsSendPaymentForm(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+func (r *Router) processPaymentInvoice(ctx context.Context, sc *session.SessionContext, uid int64, invoice tl.InputInvoiceClass) *tl.Updates {
+	now := int32(time.Now().Unix())
+	if inv, ok := invoice.(*tl.InputInvoiceStarGift); ok {
+		_, toUID, err := resolveInputPeer(sc, inv.Peer)
+		if err != nil || toUID == 0 {
+			toUID = uid
+		}
+		msg := ""
+		if tw, ok := inv.Message.(*tl.TextWithEntities); ok {
+			msg = tw.Text
+		}
+		ug, gerr := r.store.SendStarGift(ctx, uid, toUID, inv.GiftId, msg)
+		var upds []tl.UpdateClass
+		if gerr == nil && ug != nil {
+			upds = append(upds, &tl.UpdateMessageID{Id: int32(ug.ID)})
+		}
+		return &tl.Updates{Updates: upds, Date: now}
+	}
+	_, _, _ = r.store.AddStarsTransaction(ctx, uid, store.PeerTypeUser, uid, -50, "Stars Payment", "Paid via local Stars ledger")
+	return &tl.Updates{Date: now}
+}
+
+func (r *Router) paymentsSendPaymentForm(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
 	uid, err := requireAuth(sc)
 	if err != nil {
 		return nil, err
 	}
-	_, _, _ = r.store.AddStarsTransaction(ctx, uid, store.PeerTypeUser, uid, -50, "Payment Form", "Self-hosted order")
-	return &tl.PaymentsPaymentResult{Updates: &tl.Updates{Date: int32(time.Now().Unix())}}, nil
+	in := req.(*tl.PaymentsSendPaymentFormRequest)
+	return &tl.PaymentsPaymentResult{Updates: r.processPaymentInvoice(ctx, sc, uid, in.Invoice)}, nil
 }
 
 func (r *Router) paymentsGetSavedInfo(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
@@ -258,13 +283,13 @@ func (r *Router) paymentsGetStarsStatus(ctx context.Context, sc *session.Session
 	}, nil
 }
 
-func (r *Router) paymentsSendStarsForm(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+func (r *Router) paymentsSendStarsForm(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
 	uid, err := requireAuth(sc)
 	if err != nil {
 		return nil, err
 	}
-	_, _, _ = r.store.AddStarsTransaction(ctx, uid, store.PeerTypeUser, uid, -50, "Stars Payment", "Paid via local Stars ledger")
-	return &tl.PaymentsPaymentResult{Updates: &tl.Updates{Date: int32(time.Now().Unix())}}, nil
+	in := req.(*tl.PaymentsSendStarsFormRequest)
+	return &tl.PaymentsPaymentResult{Updates: r.processPaymentInvoice(ctx, sc, uid, in.Invoice)}, nil
 }
 
 func (r *Router) paymentsGetStarsRevenueStats(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
@@ -383,11 +408,158 @@ func (r *Router) paymentsGetUniqueStarGift(_ context.Context, sc *session.Sessio
 	}, nil
 }
 
-func (r *Router) paymentsGetSavedStarGifts(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+func resolveSavedGiftID(sg tl.InputSavedStarGiftClass) int64 {
+	switch v := sg.(type) {
+	case *tl.InputSavedStarGiftUser:
+		return int64(v.MsgId)
+	case *tl.InputSavedStarGiftChat:
+		return v.SavedId
+	case *tl.InputSavedStarGiftSlug:
+		s := strings.TrimPrefix(v.Slug, "margelet_gift_")
+		if id, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return id
+		}
+	}
+	return 0
+}
+
+func (r *Router) paymentsSaveStarGift(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
 	if _, err := requireAuth(sc); err != nil {
 		return nil, err
 	}
-	return &tl.PaymentsSavedStarGifts{}, nil
+	in := req.(*tl.PaymentsSaveStarGiftRequest)
+	if gid := resolveSavedGiftID(in.Stargift); gid > 0 {
+		_ = r.store.SaveUserStarGift(ctx, gid, !in.Unsave)
+	}
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) paymentsConvertStarGift(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.PaymentsConvertStarGiftRequest)
+	if gid := resolveSavedGiftID(in.Stargift); gid > 0 {
+		_, _ = r.store.ConvertUserStarGift(ctx, uid, gid)
+	}
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) paymentsTransferStarGift(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	in := req.(*tl.PaymentsTransferStarGiftRequest)
+	_, toUID, err := resolveInputPeer(sc, in.ToId)
+	if err != nil || toUID == 0 {
+		return nil, &session.RPCError{Code: 400, Message: "PEER_ID_INVALID"}
+	}
+	if gid := resolveSavedGiftID(in.Stargift); gid > 0 {
+		_ = r.store.TransferUserStarGift(ctx, gid, toUID)
+	}
+	return &tl.Updates{Date: int32(time.Now().Unix())}, nil
+}
+
+func (r *Router) paymentsUpgradeStarGift(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.PaymentsUpgradeStarGiftRequest)
+	if gid := resolveSavedGiftID(in.Stargift); gid > 0 {
+		_, _ = r.store.UpgradeUserStarGift(ctx, uid, gid)
+	}
+	return &tl.Updates{Date: int32(time.Now().Unix())}, nil
+}
+
+func (r *Router) paymentsUpdateStarGiftPrice(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.PaymentsUpdateStarGiftPriceRequest)
+	var price int64
+	if sa, ok := in.ResellAmount.(*tl.StarsAmount); ok {
+		price = sa.Amount
+	}
+	if gid := resolveSavedGiftID(in.Stargift); gid > 0 {
+		_ = r.store.SetStarGiftResalePrice(ctx, uid, gid, price)
+	}
+	return &tl.Updates{Date: int32(time.Now().Unix())}, nil
+}
+
+func (r *Router) paymentsGetSavedStarGifts(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	ownerID := uid
+	if gReq, ok := req.(*tl.PaymentsGetSavedStarGiftsRequest); ok {
+		if _, pid, perr := resolveInputPeer(sc, gReq.Peer); perr == nil && pid != 0 {
+			ownerID = pid
+		}
+	}
+	rows, _ := r.store.ListUserStarGifts(ctx, ownerID)
+	gifts := make([]tl.SavedStarGiftClass, 0, len(rows))
+	var users []tl.UserClass
+	seenUsers := map[int64]bool{}
+	for _, g := range rows {
+		var giftObj tl.StarGiftClass
+		if g.Upgraded && g.Slug != "" {
+			var resellPtr *[]tl.StarsAmountClass
+			if g.ResellStars > 0 {
+				ra := []tl.StarsAmountClass{&tl.StarsAmount{Amount: g.ResellStars}}
+				resellPtr = &ra
+			}
+			giftObj = &tl.StarGiftUnique{
+				Id:                 g.ID,
+				GiftId:             g.GiftID,
+				Title:              g.GiftTitle,
+				Slug:               g.Slug,
+				Num:                1,
+				OwnerId:            &tl.PeerUser{UserId: g.ToUserID},
+				AvailabilityIssued: 1,
+				AvailabilityTotal:  1000,
+				ResellAmount:       resellPtr,
+			}
+		} else {
+			giftObj = &tl.StarGift{
+				Id:           g.GiftID,
+				Sticker:      &tl.DocumentEmpty{Id: 0},
+				Stars:        g.GiftStars,
+				ConvertStars: g.GiftStars / 2,
+				Title:        tl.Ptr(g.GiftTitle),
+			}
+		}
+		var msgObj tl.TextWithEntitiesClass
+		if g.Message != "" {
+			msgObj = &tl.TextWithEntities{Text: g.Message}
+		}
+		gifts = append(gifts, &tl.SavedStarGift{
+			Unsaved:      !g.Saved,
+			CanUpgrade:   !g.Upgraded,
+			FromId:       &tl.PeerUser{UserId: g.FromUserID},
+			Date:         int32(g.Date.Unix()),
+			Gift:         giftObj,
+			Message:      msgObj,
+			MsgId:        tl.Ptr(int32(g.ID)),
+			SavedId:      tl.Ptr(g.ID),
+			ConvertStars: tl.Ptr(g.GiftStars / 2),
+			UpgradeStars: tl.Ptr(int64(25)),
+		})
+		if !seenUsers[g.FromUserID] {
+			seenUsers[g.FromUserID] = true
+			if u, _ := r.store.GetUserByID(ctx, g.FromUserID); u != nil {
+				users = append(users, r.userToTL(ctx, u, uid))
+			}
+		}
+	}
+	return &tl.PaymentsSavedStarGifts{
+		Count: int32(len(gifts)),
+		Gifts: gifts,
+		Users: users,
+	}, nil
 }
 
 func (r *Router) paymentsGetStarGiftWithdrawalUrl(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
@@ -404,12 +576,27 @@ func (r *Router) paymentsGetResaleStarGifts(_ context.Context, sc *session.Sessi
 	return &tl.PaymentsResaleStarGifts{}, nil
 }
 
-func (r *Router) paymentsCreateStarGiftCollection(_ context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) paymentsCreateStarGiftCollection(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
 	in := req.(*tl.PaymentsCreateStarGiftCollectionRequest)
-	return &tl.StarGiftCollection{CollectionId: 1, Title: in.Title, Hash: 1}, nil
+	pt, pid, perr := resolveInputPeer(sc, in.Peer)
+	if perr != nil || pid == 0 {
+		pt, pid = store.PeerTypeUser, uid
+	}
+	var ids []int64
+	for _, sg := range in.Stargift {
+		if id := resolveSavedGiftID(sg); id > 0 {
+			ids = append(ids, id)
+		}
+	}
+	row, cerr := r.store.CreateStarGiftCollection(ctx, pt, pid, in.Title, ids)
+	if cerr != nil {
+		return &tl.StarGiftCollection{CollectionId: 1, Title: in.Title, GiftsCount: int32(len(ids)), Hash: 1}, nil
+	}
+	return &tl.StarGiftCollection{CollectionId: row.CollectionID, Title: row.Title, GiftsCount: int32(len(row.GiftIDs)), Hash: int64(row.CollectionID)}, nil
 }
 
 func (r *Router) paymentsUpdateStarGiftCollection(_ context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -421,14 +608,44 @@ func (r *Router) paymentsUpdateStarGiftCollection(_ context.Context, sc *session
 	if in.Title != nil {
 		title = *in.Title
 	}
-	return &tl.StarGiftCollection{CollectionId: in.CollectionId, Title: title, Hash: 1}, nil
+	return &tl.StarGiftCollection{CollectionId: in.CollectionId, Title: title, Hash: int64(in.CollectionId)}, nil
 }
 
-func (r *Router) paymentsGetStarGiftCollections(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) paymentsDeleteStarGiftCollection(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.PaymentsStarGiftCollections{}, nil
+	in := req.(*tl.PaymentsDeleteStarGiftCollectionRequest)
+	pt, pid, perr := resolveInputPeer(sc, in.Peer)
+	if perr != nil || pid == 0 {
+		pt, pid = store.PeerTypeUser, uid
+	}
+	_ = r.store.DeleteStarGiftCollection(ctx, pt, pid, in.CollectionId)
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) paymentsGetStarGiftCollections(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.PaymentsGetStarGiftCollectionsRequest)
+	pt, pid, perr := resolveInputPeer(sc, in.Peer)
+	if perr != nil || pid == 0 {
+		pt, pid = store.PeerTypeUser, uid
+	}
+	rows, _ := r.store.ListStarGiftCollections(ctx, pt, pid)
+	cols := make([]tl.StarGiftCollectionClass, 0, len(rows))
+	for _, c := range rows {
+		cols = append(cols, &tl.StarGiftCollection{
+			CollectionId: c.CollectionID,
+			Title:        c.Title,
+			GiftsCount:   int32(len(c.GiftIDs)),
+			Hash:         int64(c.CollectionID),
+		})
+	}
+	return &tl.PaymentsStarGiftCollections{Collections: cols}, nil
 }
 
 func (r *Router) paymentsGetUniqueStarGiftValueInfo(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
@@ -578,23 +795,127 @@ func (r *Router) paymentsCreateOnrampSession(_ context.Context, sc *session.Sess
 	}, nil
 }
 
-func (r *Router) premiumGetBoostsList(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) premiumGetBoostsList(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.PremiumBoostsList{}, nil
+	pt, pid := store.PeerTypeUser, uid
+	if gl, ok := req.(*tl.PremiumGetBoostsListRequest); ok {
+		if rpt, rpid, rerr := resolveInputPeer(sc, gl.Peer); rerr == nil && rpid != 0 {
+			pt, pid = rpt, rpid
+		}
+	}
+	rows, _ := r.store.ListBoostsForPeer(ctx, pt, pid)
+	boosts := make([]tl.BoostClass, 0, len(rows))
+	var users []tl.UserClass
+	seen := map[int64]bool{}
+	for _, b := range rows {
+		uidCopy := b.UserID
+		boosts = append(boosts, &tl.Boost{
+			Id:      b.ID,
+			UserId:  &uidCopy,
+			Date:    int32(b.CreatedAt.Unix()),
+			Expires: int32(b.ExpiresAt.Unix()),
+		})
+		if !seen[b.UserID] {
+			seen[b.UserID] = true
+			if u, _ := r.store.GetUserByID(ctx, b.UserID); u != nil {
+				users = append(users, r.userToTL(ctx, u, uid))
+			}
+		}
+	}
+	return &tl.PremiumBoostsList{
+		Count:  int32(len(boosts)),
+		Boosts: boosts,
+		Users:  users,
+	}, nil
 }
 
-func (r *Router) premiumGetMyBoosts(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) premiumApplyBoost(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.PremiumMyBoosts{}, nil
+	in := req.(*tl.PremiumApplyBoostRequest)
+	pt, pid, perr := resolveInputPeer(sc, in.Peer)
+	if perr != nil || pid == 0 {
+		return nil, &session.RPCError{Code: 400, Message: "PEER_ID_INVALID"}
+	}
+	slots := []int32{1}
+	if in.Slots != nil && len(*in.Slots) > 0 {
+		slots = *in.Slots
+	}
+	for _, slot := range slots {
+		_, _ = r.store.ApplyBoost(ctx, uid, pt, pid, slot)
+	}
+	return r.premiumGetMyBoosts(ctx, sc, req)
 }
 
-func (r *Router) premiumGetBoostsStatus(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) premiumGetMyBoosts(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.PremiumBoostsStatus{Level: 1, CurrentLevelBoosts: 0, Boosts: 1, BoostUrl: "https://t.me/boost"}, nil
+	rows, _ := r.store.ListBoostsByUser(ctx, uid)
+	myBoosts := make([]tl.MyBoostClass, 0, len(rows))
+	var chats []tl.ChatClass
+	seenChat := map[int64]bool{}
+	for _, b := range rows {
+		myBoosts = append(myBoosts, &tl.MyBoost{
+			Slot:    b.Slot,
+			Peer:    peerToTL(b.PeerType, b.PeerID),
+			Date:    int32(b.CreatedAt.Unix()),
+			Expires: int32(b.ExpiresAt.Unix()),
+		})
+		if b.PeerType == store.PeerTypeChannel && !seenChat[b.PeerID] {
+			seenChat[b.PeerID] = true
+			if ch, _ := r.store.GetChannel(ctx, b.PeerID); ch != nil {
+				cnt, _ := r.store.CountChannelParticipants(ctx, ch.ID)
+				chats = append(chats, r.channelToTL(ch, cnt, ch.CreatorID == uid))
+			}
+		}
+	}
+	u, _ := r.store.GetUserByID(ctx, uid)
+	return &tl.PremiumMyBoosts{
+		MyBoosts: myBoosts,
+		Chats:    chats,
+		Users:    []tl.UserClass{r.userToTL(ctx, u, uid)},
+	}, nil
+}
+
+func (r *Router) premiumGetBoostsStatus(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.PremiumGetBoostsStatusRequest)
+	pt, pid, perr := resolveInputPeer(sc, in.Peer)
+	if perr != nil || pid == 0 {
+		pt, pid = store.PeerTypeUser, uid
+	}
+	rows, _ := r.store.ListBoostsForPeer(ctx, pt, pid)
+	count := int32(len(rows))
+	level := count + 1
+	var mySlots []int32
+	myBoost := false
+	for _, b := range rows {
+		if b.UserID == uid {
+			myBoost = true
+			mySlots = append(mySlots, b.Slot)
+		}
+	}
+	var slotsPtr *[]int32
+	if len(mySlots) > 0 {
+		slotsPtr = &mySlots
+	}
+	return &tl.PremiumBoostsStatus{
+		MyBoost:            myBoost,
+		Level:              level,
+		CurrentLevelBoosts: count,
+		Boosts:             count,
+		NextLevelBoosts:    tl.Ptr(level),
+		BoostUrl:           fmt.Sprintf("https://t.me/boost?c=%d", pid),
+		MyBoostSlots:       slotsPtr,
+	}, nil
 }

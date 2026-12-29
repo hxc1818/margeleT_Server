@@ -3,6 +3,9 @@ package rpc
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/hxc1818/margeleT_Server/pkg/mtproto/session"
@@ -44,14 +47,14 @@ func (r *Router) registerAccountExt() {
 	r.register(&tl.AccountSetContactSignUpNotificationRequest{}, r.accountSetContactSignUpNotification)
 	r.register(&tl.AccountGetNotifyExceptionsRequest{}, r.accountEmptyUpdates)
 	r.register(&tl.AccountUploadWallPaperRequest{}, r.accountUploadWallPaper)
-	r.register(&tl.AccountSaveWallPaperRequest{}, r.accountBoolOK)
+	r.register(&tl.AccountSaveWallPaperRequest{}, r.accountSaveWallPaper)
 	r.register(&tl.AccountInstallWallPaperRequest{}, r.accountBoolOK)
-	r.register(&tl.AccountResetWallPapersRequest{}, r.accountBoolOK)
+	r.register(&tl.AccountResetWallPapersRequest{}, r.accountResetWallPapers)
 	r.register(&tl.AccountSaveAutoDownloadSettingsRequest{}, r.accountSaveAutoDownloadSettings)
 	r.register(&tl.AccountUploadThemeRequest{}, r.accountUploadTheme)
 	r.register(&tl.AccountCreateThemeRequest{}, r.accountCreateTheme)
 	r.register(&tl.AccountUpdateThemeRequest{}, r.accountUpdateTheme)
-	r.register(&tl.AccountSaveThemeRequest{}, r.accountBoolOK)
+	r.register(&tl.AccountSaveThemeRequest{}, r.accountSaveTheme)
 	r.register(&tl.AccountInstallThemeRequest{}, r.accountBoolOK)
 	r.register(&tl.AccountSetContentSettingsRequest{}, r.accountSetContentSettings)
 	r.register(&tl.AccountGetMultiWallPapersRequest{}, r.accountGetMultiWallPapers)
@@ -88,22 +91,22 @@ func (r *Router) registerAccountExt() {
 	r.register(&tl.AccountUpdateBirthdayRequest{}, r.accountKVSave("birthday"))
 	r.register(&tl.AccountCreateBusinessChatLinkRequest{}, r.accountCreateBusinessChatLink)
 	r.register(&tl.AccountEditBusinessChatLinkRequest{}, r.accountEditBusinessChatLink)
-	r.register(&tl.AccountDeleteBusinessChatLinkRequest{}, r.accountBoolOK)
+	r.register(&tl.AccountDeleteBusinessChatLinkRequest{}, r.accountDeleteBusinessChatLink)
 	r.register(&tl.AccountGetBusinessChatLinksRequest{}, r.accountGetBusinessChatLinks)
 	r.register(&tl.AccountResolveBusinessChatLinkRequest{}, r.accountResolveBusinessChatLink)
-	r.register(&tl.AccountUpdatePersonalChannelRequest{}, r.accountBoolOK)
+	r.register(&tl.AccountUpdatePersonalChannelRequest{}, r.accountUpdatePersonalChannel)
 	r.register(&tl.AccountToggleSponsoredMessagesRequest{}, r.accountBoolOK)
 	r.register(&tl.AccountSetReactionsNotifySettingsRequest{}, r.accountSetReactionsNotifySettings)
 	r.register(&tl.AccountGetCollectibleEmojiStatusesRequest{}, r.accountEmptyEmojiStatuses)
 	r.register(&tl.AccountGetPaidMessagesRevenueRequest{}, r.accountGetPaidMessagesRevenue)
 	r.register(&tl.AccountToggleNoPaidMessagesExceptionRequest{}, r.accountBoolOK)
 	r.register(&tl.AccountSetMainProfileTabRequest{}, r.accountBoolOK)
-	r.register(&tl.AccountSaveMusicRequest{}, r.accountBoolOK)
+	r.register(&tl.AccountSaveMusicRequest{}, r.accountSaveMusic)
 	r.register(&tl.AccountGetSavedMusicIdsRequest{}, r.accountGetSavedMusicIds)
 	r.register(&tl.AccountGetUniqueGiftChatThemesRequest{}, r.accountGetUniqueGiftChatThemes)
 	r.register(&tl.AccountInitPasskeyRegistrationRequest{}, r.accountInitPasskeyRegistration)
 	r.register(&tl.AccountRegisterPasskeyRequest{}, r.accountRegisterPasskey)
-	r.register(&tl.AccountDeletePasskeyRequest{}, r.accountBoolOK)
+	r.register(&tl.AccountDeletePasskeyRequest{}, r.accountDeletePasskey)
 	r.register(&tl.AccountConfirmBotConnectionRequest{}, r.accountBoolOK)
 	r.register(&tl.AccountGetWebBrowserSettingsRequest{}, r.accountGetWebBrowserSettings)
 	r.register(&tl.AccountUpdateWebBrowserSettingsRequest{}, r.accountGetWebBrowserSettings)
@@ -291,14 +294,65 @@ func (r *Router) accountUploadWallPaper(ctx context.Context, sc *session.Session
 	if err != nil {
 		return nil, err
 	}
+	slug := randomHex(8)
+	_ = r.store.SetKV(ctx, uid, "wallpapers", fmt.Sprintf("%d", fRow.ID), map[string]any{
+		"id":          fRow.ID,
+		"access_hash": fRow.AccessHash,
+		"slug":        slug,
+		"file_id":     fRow.ID,
+	})
 	return &tl.WallPaper{
 		Id:         fRow.ID,
 		Creator:    true,
 		AccessHash: fRow.AccessHash,
-		Slug:       randomHex(8),
+		Slug:       slug,
 		Document:   fileRowToDocument(fRow),
 		Settings:   in.Settings,
 	}, nil
+}
+
+func (r *Router) accountSaveWallPaper(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.AccountSaveWallPaperRequest)
+	var id int64 = 1
+	var ah int64
+	slug := "wp"
+	switch w := in.Wallpaper.(type) {
+	case *tl.InputWallPaper:
+		id, ah = w.Id, w.AccessHash
+		slug = fmt.Sprintf("wp_%d", id)
+	case *tl.InputWallPaperSlug:
+		slug = w.Slug
+	case *tl.InputWallPaperNoFile:
+		id = w.Id
+		slug = fmt.Sprintf("wp_%d", id)
+	}
+	if tl.IsTrue(in.Unsave) {
+		_ = r.store.DeleteKV(ctx, uid, "wallpapers", fmt.Sprintf("%d", id))
+	} else {
+		_ = r.store.SetKV(ctx, uid, "wallpapers", fmt.Sprintf("%d", id), map[string]any{
+			"id":          id,
+			"access_hash": ah,
+			"slug":        slug,
+			"file_id":     id,
+		})
+	}
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) accountResetWallPapers(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	kvs, _ := r.store.ListKV(ctx, uid, "wallpapers")
+	for k := range kvs {
+		_ = r.store.DeleteKV(ctx, uid, "wallpapers", k)
+	}
+	return tl.FromBool(true), nil
 }
 
 func (r *Router) accountSaveAutoDownloadSettings(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -307,7 +361,13 @@ func (r *Router) accountSaveAutoDownloadSettings(ctx context.Context, sc *sessio
 		return nil, err
 	}
 	in := req.(*tl.AccountSaveAutoDownloadSettingsRequest)
-	_ = r.store.SetKV(ctx, uid, "account", "autodownload", in.Settings)
+	key := "autodownload_med"
+	if in.Low {
+		key = "autodownload_low"
+	} else if in.High {
+		key = "autodownload_high"
+	}
+	_ = r.store.SetKV(ctx, uid, "account", key, in.Settings)
 	return tl.FromBool(true), nil
 }
 
@@ -324,16 +384,20 @@ func (r *Router) accountUploadTheme(ctx context.Context, sc *session.SessionCont
 	return fileRowToDocument(fRow), nil
 }
 
-func (r *Router) accountCreateTheme(_ context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) accountCreateTheme(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
 	in := req.(*tl.AccountCreateThemeRequest)
-	return &tl.Theme{Creator: true, Id: time.Now().Unix(), Slug: in.Slug, Title: in.Title}, nil
+	id := time.Now().UnixNano() & 0x7fffffffffffffff
+	_ = r.store.SetKV(ctx, uid, "themes", in.Slug, map[string]any{"id": id, "slug": in.Slug, "title": in.Title})
+	return &tl.Theme{Creator: true, Id: id, Slug: in.Slug, Title: in.Title}, nil
 }
 
-func (r *Router) accountUpdateTheme(_ context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) accountUpdateTheme(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
 	in := req.(*tl.AccountUpdateThemeRequest)
@@ -345,7 +409,37 @@ func (r *Router) accountUpdateTheme(_ context.Context, sc *session.SessionContex
 	if in.Slug != nil {
 		slug = *in.Slug
 	}
-	return &tl.Theme{Creator: true, Id: 1, Slug: slug, Title: title}, nil
+	var id int64 = 1
+	if it, ok := in.Theme.(*tl.InputTheme); ok {
+		id = it.Id
+	} else if its, ok := in.Theme.(*tl.InputThemeSlug); ok && in.Slug == nil {
+		slug = its.Slug
+	}
+	_ = r.store.SetKV(ctx, uid, "themes", slug, map[string]any{"id": id, "slug": slug, "title": title})
+	return &tl.Theme{Creator: true, Id: id, Slug: slug, Title: title}, nil
+}
+
+func (r *Router) accountSaveTheme(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.AccountSaveThemeRequest)
+	var id int64 = 1
+	slug := "theme"
+	switch t := in.Theme.(type) {
+	case *tl.InputTheme:
+		id = t.Id
+		slug = fmt.Sprintf("theme_%d", id)
+	case *tl.InputThemeSlug:
+		slug = t.Slug
+	}
+	if tl.IsTrue(in.Unsave) {
+		_ = r.store.DeleteKV(ctx, uid, "themes", slug)
+	} else {
+		_ = r.store.SetKV(ctx, uid, "themes", slug, map[string]any{"id": id, "slug": slug, "title": slug})
+	}
+	return tl.FromBool(true), nil
 }
 
 func (r *Router) accountSetContentSettings(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -358,9 +452,13 @@ func (r *Router) accountSetContentSettings(ctx context.Context, sc *session.Sess
 	return tl.FromBool(true), nil
 }
 
-func (r *Router) accountGetMultiWallPapers(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) accountGetMultiWallPapers(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	obj, err := r.accountGetWallPapers(ctx, sc, req)
+	if err != nil {
 		return nil, err
+	}
+	if wp, ok := obj.(*tl.AccountWallPapers); ok {
+		return &tl.VectorObject[tl.WallPaperClass]{Items: wp.Wallpapers}, nil
 	}
 	return &tl.VectorObject[tl.WallPaperClass]{}, nil
 }
@@ -382,9 +480,22 @@ func (r *Router) accountResetPassword(_ context.Context, sc *session.SessionCont
 	return &tl.AccountResetPasswordOk{}, nil
 }
 
-func (r *Router) accountSaveRingtone(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) accountSaveRingtone(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
+	}
+	in := req.(*tl.AccountSaveRingtoneRequest)
+	if idoc, ok := in.Id.(*tl.InputDocument); ok && idoc.Id != 0 {
+		key := fmt.Sprintf("%d", idoc.Id)
+		if tl.IsTrue(in.Unsave) {
+			_ = r.store.DeleteKV(ctx, uid, "ringtones", key)
+		} else {
+			_ = r.store.SetKV(ctx, uid, "ringtones", key, idoc.Id)
+			if f, _ := r.store.GetFileByID(ctx, idoc.Id); f != nil {
+				return &tl.AccountSavedRingtoneConverted{Document: fileRowToDocument(f)}, nil
+			}
+		}
 	}
 	return &tl.AccountSavedRingtone{}, nil
 }
@@ -464,13 +575,14 @@ func (r *Router) accountCreateBusinessChatLink(ctx context.Context, sc *session.
 		msg = ib.Message
 		title = ib.Title
 	}
-	link := &tl.BusinessChatLink{Link: "https://t.me/m/" + slug, Message: msg, Title: title}
-	_ = r.store.SetKV(ctx, uid, "business_links", slug, map[string]any{"message": msg, "url": link.Link})
-	return link, nil
+	urlStr := "https://t.me/m/" + slug
+	_ = r.store.SetKV(ctx, uid, "business_links", slug, map[string]any{"slug": slug, "message": msg, "title": title, "url": urlStr})
+	return &tl.BusinessChatLink{Link: urlStr, Message: msg, Title: title}, nil
 }
 
-func (r *Router) accountEditBusinessChatLink(_ context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) accountEditBusinessChatLink(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
 	in := req.(*tl.AccountEditBusinessChatLinkRequest)
@@ -480,29 +592,80 @@ func (r *Router) accountEditBusinessChatLink(_ context.Context, sc *session.Sess
 		msg = ib.Message
 		title = ib.Title
 	}
-	return &tl.BusinessChatLink{Link: "https://t.me/m/" + in.Slug, Message: msg, Title: title}, nil
+	urlStr := "https://t.me/m/" + in.Slug
+	_ = r.store.SetKV(ctx, uid, "business_links", in.Slug, map[string]any{"slug": in.Slug, "message": msg, "title": title, "url": urlStr})
+	return &tl.BusinessChatLink{Link: urlStr, Message: msg, Title: title}, nil
 }
 
-func (r *Router) accountGetBusinessChatLinks(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
-		return nil, err
-	}
-	return &tl.AccountBusinessChatLinks{}, nil
-}
-
-func (r *Router) accountResolveBusinessChatLink(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+func (r *Router) accountDeleteBusinessChatLink(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
 	uid, err := requireAuth(sc)
 	if err != nil {
 		return nil, err
 	}
-	return &tl.AccountResolvedBusinessChatLinks{Peer: &tl.PeerUser{UserId: uid}}, nil
+	in := req.(*tl.AccountDeleteBusinessChatLinkRequest)
+	_ = r.store.DeleteKV(ctx, uid, "business_links", in.Slug)
+	return tl.FromBool(true), nil
 }
 
-func (r *Router) accountSetReactionsNotifySettings(_ context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) accountGetBusinessChatLinks(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	kvs, _ := r.store.ListKV(ctx, uid, "business_links")
+	links := make([]tl.BusinessChatLinkClass, 0, len(kvs))
+	for _, raw := range kvs {
+		var saved struct {
+			URL     string  `json:"url"`
+			Message string  `json:"message"`
+			Title   *string `json:"title"`
+		}
+		if json.Unmarshal(raw, &saved) == nil && saved.URL != "" {
+			links = append(links, &tl.BusinessChatLink{Link: saved.URL, Message: saved.Message, Title: saved.Title})
+		}
+	}
+	return &tl.AccountBusinessChatLinks{Links: links}, nil
+}
+
+func (r *Router) accountResolveBusinessChatLink(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.AccountResolveBusinessChatLinkRequest)
+	var saved struct {
+		Message string `json:"message"`
+	}
+	_, _ = r.store.GetKV(ctx, uid, "business_links", in.Slug, &saved)
+	return &tl.AccountResolvedBusinessChatLinks{
+		Peer:    &tl.PeerUser{UserId: uid},
+		Message: saved.Message,
+	}, nil
+}
+
+func (r *Router) accountUpdatePersonalChannel(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.AccountUpdatePersonalChannelRequest)
+	var cid int64
+	if ic, ok := in.Channel.(*tl.InputChannel); ok {
+		cid = ic.ChannelId
+	}
+	_ = r.store.SetKV(ctx, uid, "account", "personal_channel", cid)
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) accountSetReactionsNotifySettings(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
 	in := req.(*tl.AccountSetReactionsNotifySettingsRequest)
+	if s, ok := in.Settings.(*tl.ReactionsNotifySettings); ok {
+		_ = r.store.SetKV(ctx, uid, "account", "reactions_show_previews", tl.IsTrue(s.ShowPreviews))
+	}
 	return in.Settings, nil
 }
 
@@ -513,11 +676,39 @@ func (r *Router) accountGetPaidMessagesRevenue(_ context.Context, sc *session.Se
 	return &tl.AccountPaidMessagesRevenue{StarsAmount: 0}, nil
 }
 
-func (r *Router) accountGetSavedMusicIds(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) accountSaveMusic(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.AccountSavedMusicIdsNotModified{}, nil
+	in := req.(*tl.AccountSaveMusicRequest)
+	if idoc, ok := in.Id.(*tl.InputDocument); ok && idoc.Id != 0 {
+		key := fmt.Sprintf("%d", idoc.Id)
+		if in.Unsave {
+			_ = r.store.DeleteKV(ctx, uid, "saved_music", key)
+		} else {
+			_ = r.store.SetKV(ctx, uid, "saved_music", key, idoc.Id)
+		}
+	}
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) accountGetSavedMusicIds(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	kvs, _ := r.store.ListKV(ctx, uid, "saved_music")
+	if len(kvs) == 0 {
+		return &tl.AccountSavedMusicIdsNotModified{}, nil
+	}
+	ids := make([]int64, 0, len(kvs))
+	for k := range kvs {
+		if id, err := strconv.ParseInt(k, 10, 64); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	return &tl.AccountSavedMusicIds{Ids: ids}, nil
 }
 
 func (r *Router) accountGetUniqueGiftChatThemes(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
@@ -534,11 +725,24 @@ func (r *Router) accountInitPasskeyRegistration(_ context.Context, sc *session.S
 	return &tl.AccountPasskeyRegistrationOptions{Options: &tl.DataJSON{Data: `{"challenge":"` + randomHex(16) + `"}`}}, nil
 }
 
-func (r *Router) accountRegisterPasskey(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) accountRegisterPasskey(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.Passkey{Id: randomHex(8), Name: "Passkey", Date: int32(time.Now().Unix())}, nil
+	pk := &tl.Passkey{Id: randomHex(8), Name: "Passkey", Date: int32(time.Now().Unix())}
+	_ = r.store.SetKV(ctx, uid, "passkeys", pk.Id, pk)
+	return pk, nil
+}
+
+func (r *Router) accountDeletePasskey(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.AccountDeletePasskeyRequest)
+	_ = r.store.DeleteKV(ctx, uid, "passkeys", in.Id)
+	return tl.FromBool(true), nil
 }
 
 func (r *Router) accountGetWebBrowserSettings(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {

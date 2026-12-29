@@ -29,12 +29,12 @@ func (r *Router) registerPhone() {
 	r.register(&tl.PhoneLeaveGroupCallRequest{}, r.phoneLeaveGroupCall)
 	r.register(&tl.PhoneInviteToGroupCallRequest{}, r.phoneEmptyUpdates)
 	r.register(&tl.PhoneDiscardGroupCallRequest{}, r.phoneDiscardGroupCall)
-	r.register(&tl.PhoneToggleGroupCallSettingsRequest{}, r.phoneEmptyUpdates)
+	r.register(&tl.PhoneToggleGroupCallSettingsRequest{}, r.phoneToggleGroupCallSettings)
 	r.register(&tl.PhoneGetGroupCallRequest{}, r.phoneGetGroupCall)
 	r.register(&tl.PhoneGetGroupParticipantsRequest{}, r.phoneGetGroupParticipants)
 	r.register(&tl.PhoneCheckGroupCallRequest{}, r.phoneCheckGroupCall)
 	r.register(&tl.PhoneToggleGroupCallRecordRequest{}, r.phoneToggleGroupCallRecord)
-	r.register(&tl.PhoneEditGroupCallParticipantRequest{}, r.phoneEmptyUpdates)
+	r.register(&tl.PhoneEditGroupCallParticipantRequest{}, r.phoneEditGroupCallParticipant)
 	r.register(&tl.PhoneEditGroupCallTitleRequest{}, r.phoneEditGroupCallTitle)
 	r.register(&tl.PhoneGetGroupCallJoinAsRequest{}, r.phoneGetGroupCallJoinAs)
 	r.register(&tl.PhoneExportGroupCallInviteRequest{}, r.phoneExportGroupCallInvite)
@@ -51,7 +51,7 @@ func (r *Router) registerPhone() {
 	r.register(&tl.PhoneInviteConferenceCallParticipantRequest{}, r.phoneEmptyUpdates)
 	r.register(&tl.PhoneDeclineConferenceCallInviteRequest{}, r.phoneEmptyUpdates)
 	r.register(&tl.PhoneGetGroupCallChainBlocksRequest{}, r.phoneEmptyUpdates)
-	r.register(&tl.PhoneSendGroupCallMessageRequest{}, r.phoneEmptyUpdates)
+	r.register(&tl.PhoneSendGroupCallMessageRequest{}, r.phoneSendGroupCallMessage)
 	r.register(&tl.PhoneSendGroupCallEncryptedMessageRequest{}, r.phoneBoolOK)
 	r.register(&tl.PhoneDeleteGroupCallMessagesRequest{}, r.phoneEmptyUpdates)
 	r.register(&tl.PhoneDeleteGroupCallParticipantMessagesRequest{}, r.phoneEmptyUpdates)
@@ -660,6 +660,77 @@ func (r *Router) phoneGetGroupCallStreamRtmpUrl(_ context.Context, sc *session.S
 		Url: fmt.Sprintf("rtmp://%s:1935/live", host),
 		Key: "margelet_stream_" + randomHex(8),
 	}, nil
+}
+
+func (r *Router) phoneToggleGroupCallSettings(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	in := req.(*tl.PhoneToggleGroupCallSettingsRequest)
+	callID := resolveInputGroupCallID(in.Call)
+	if in.JoinMuted != nil {
+		_ = r.store.UpdateGroupCallField(ctx, callID, "join_muted = $2", tl.IsTrue(in.JoinMuted))
+	}
+	row, _ := r.store.GetGroupCall(ctx, callID)
+	var upds []tl.UpdateClass
+	if row != nil {
+		upds = append(upds, &tl.UpdateGroupCall{Call: groupCallRowToTL(row)})
+	}
+	return &tl.Updates{Updates: upds, Date: int32(time.Now().Unix())}, nil
+}
+
+func (r *Router) phoneEditGroupCallParticipant(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.PhoneEditGroupCallParticipantRequest)
+	callID := resolveInputGroupCallID(in.Call)
+	pt, pid, perr := resolveInputPeer(sc, in.Participant)
+	if perr != nil || pid == 0 {
+		pt, pid = store.PeerTypeUser, uid
+	}
+	var mutedPtr, raisePtr *bool
+	if in.Muted != nil {
+		b := tl.IsTrue(in.Muted)
+		mutedPtr = &b
+	}
+	if in.RaiseHand != nil {
+		b := tl.IsTrue(in.RaiseHand)
+		raisePtr = &b
+	}
+	_ = r.store.EditGroupCallParticipant(ctx, callID, pt, pid, mutedPtr, in.Volume, raisePtr)
+	row, _ := r.store.GetGroupCall(ctx, callID)
+	ver := int32(1)
+	var ah int64
+	if row != nil {
+		ver = row.Version
+		ah = row.AccessHash
+	}
+	return &tl.Updates{
+		Updates: []tl.UpdateClass{
+			&tl.UpdateGroupCallParticipants{
+				Call:    &tl.InputGroupCall{Id: callID, AccessHash: ah},
+				Version: ver,
+			},
+		},
+		Date: int32(time.Now().Unix()),
+	}, nil
+}
+
+func (r *Router) phoneSendGroupCallMessage(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.PhoneSendGroupCallMessageRequest)
+	callID := resolveInputGroupCallID(in.Call)
+	txt := ""
+	if tw, ok := in.Message.(*tl.TextWithEntities); ok {
+		txt = tw.Text
+	}
+	_ = r.store.SetKV(ctx, uid, "groupcall_msg", fmt.Sprintf("%d:%d", callID, time.Now().UnixNano()), map[string]any{"call_id": callID, "user_id": uid, "text": txt})
+	return &tl.Updates{Date: int32(time.Now().Unix())}, nil
 }
 
 func (r *Router) phoneGetGroupCallStars(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {

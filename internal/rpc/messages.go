@@ -557,6 +557,27 @@ func (r *Router) messagesSendMessage(ctx context.Context, sc *session.SessionCon
 	if err != nil {
 		return nil, err
 	}
+	if in.ScheduleDate != nil && *in.ScheduleDate > int32(time.Now().Unix()) {
+		schedMsgID, serr := r.store.SaveScheduledMessage(ctx, uid, pt, pid, in.Message, time.Unix(int64(*in.ScheduleDate), 0))
+		if serr != nil {
+			return nil, &session.RPCError{Code: 500, Message: "SCHEDULE_FAILED"}
+		}
+		return &tl.Updates{
+			Updates: []tl.UpdateClass{
+				&tl.UpdateNewScheduledMessage{
+					Message: &tl.Message{
+						Out:     true,
+						Id:      schedMsgID,
+						FromId:  &tl.PeerUser{UserId: uid},
+						PeerId:  peerToTL(pt, pid),
+						Date:    *in.ScheduleDate,
+						Message: in.Message,
+					},
+				},
+			},
+			Date: int32(time.Now().Unix()),
+		}, nil
+	}
 	return r.deliverMessage(ctx, sc, uid, pt, pid, in.RandomId, in.Message, "", nil, extractReplyToMsgID(in.ReplyTo))
 }
 
@@ -628,10 +649,77 @@ func (r *Router) messagesSendMedia(ctx context.Context, sc *session.SessionConte
 				}
 			}
 		}
+	case *tl.InputMediaPoll:
+		if pl, ok := m.Poll.(*tl.Poll); ok {
+			pid64 := pl.Id
+			if pid64 == 0 {
+				pid64 = mediaRandomSeq.Add(1) + 6000000000
+			}
+			qText := ""
+			if tw, ok := pl.Question.(*tl.TextWithEntities); ok {
+				qText = tw.Text
+			}
+			var opts []storedPollOption
+			for _, a := range pl.Answers {
+				if pa, ok := a.(*tl.PollAnswer); ok {
+					tStr := ""
+					if tw, ok := pa.Text.(*tl.TextWithEntities); ok {
+						tStr = tw.Text
+					}
+					opts = append(opts, storedPollOption{Option: pa.Option, Text: tStr})
+				}
+			}
+			sol := ""
+			if m.Solution != nil {
+				sol = *m.Solution
+			}
+			optsJSON, _ := json.Marshal(opts)
+			_ = r.store.CreatePoll(ctx, pid64, pt, pid, 0, qText, optsJSON, pl.MultipleChoice, pl.Quiz, sol)
+			mediaType = "poll"
+			meta = storedMediaMeta{
+				PollID:       pid64,
+				PollQuestion: qText,
+				PollAnswers:  opts,
+				PollMulti:    pl.MultipleChoice,
+				PollQuiz:     pl.Quiz,
+			}
+		}
+	}
+
+	if in.ScheduleDate != nil && *in.ScheduleDate > int32(time.Now().Unix()) {
+		schedMsgID, serr := r.store.SaveScheduledMessage(ctx, uid, pt, pid, in.Message, time.Unix(int64(*in.ScheduleDate), 0))
+		if serr == nil {
+			return &tl.Updates{
+				Updates: []tl.UpdateClass{
+					&tl.UpdateNewScheduledMessage{
+						Message: &tl.Message{
+							Out:     true,
+							Id:      schedMsgID,
+							FromId:  &tl.PeerUser{UserId: uid},
+							PeerId:  peerToTL(pt, pid),
+							Date:    *in.ScheduleDate,
+							Message: in.Message,
+						},
+					},
+				},
+				Date: int32(time.Now().Unix()),
+			}, nil
+		}
 	}
 
 	mediaJSON, _ := json.Marshal(meta)
-	return r.deliverMessage(ctx, sc, uid, pt, pid, in.RandomId, in.Message, mediaType, mediaJSON, extractReplyToMsgID(in.ReplyTo))
+	resp, err := r.deliverMessage(ctx, sc, uid, pt, pid, in.RandomId, in.Message, mediaType, mediaJSON, extractReplyToMsgID(in.ReplyTo))
+	if err == nil && mediaType == "poll" && meta.PollID != 0 {
+		if upd, ok := resp.(*tl.Updates); ok {
+			for _, u := range upd.Updates {
+				if um, ok := u.(*tl.UpdateMessageID); ok && um.Id != 0 {
+					_ = r.store.SetPollMessageID(ctx, meta.PollID, um.Id)
+					break
+				}
+			}
+		}
+	}
+	return resp, err
 }
 
 func (r *Router) messagesEditMessage(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -699,6 +787,7 @@ func (r *Router) messagesReadHistory(ctx context.Context, sc *session.SessionCon
 	if err != nil {
 		return nil, &session.RPCError{Code: 500, Message: "INTERNAL_ERROR"}
 	}
+	_ = r.store.RecordMessageRead(ctx, pt, pid, in.MaxId, uid)
 	if pt == store.PeerTypeUser && pid != uid && r.bus != nil {
 		r.bus.PublishToUser(pid, 0, &tl.Updates{
 			Updates: []tl.UpdateClass{
@@ -964,4 +1053,33 @@ func (r *Router) messagesGetSearchCounters(_ context.Context, sc *session.Sessio
 		out = append(out, &tl.MessagesSearchCounter{Filter: f, Count: 0})
 	}
 	return &tl.VectorObject[tl.MessagesSearchCounterClass]{Items: out}, nil
+}
+
+// StartScheduler polls scheduled_messages and delivers due messages until ctx is cancelled.
+func (r *Router) StartScheduler(ctx context.Context) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			r.ProcessDueScheduledMessages(ctx)
+		}
+	}
+}
+
+// ProcessDueScheduledMessages delivers any due scheduled messages immediately.
+func (r *Router) ProcessDueScheduledMessages(ctx context.Context) {
+	if r.store == nil {
+		return
+	}
+	rows, err := r.store.PopDueScheduledMessages(ctx, 50)
+	if err != nil {
+		return
+	}
+	for _, m := range rows {
+		sc := &session.SessionContext{UserID: m.OwnerID}
+		_, _ = r.deliverMessage(ctx, sc, m.OwnerID, m.PeerType, m.PeerID, time.Now().UnixNano(), m.Message, "", nil, 0)
+	}
 }

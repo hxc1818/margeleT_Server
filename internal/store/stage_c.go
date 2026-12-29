@@ -208,6 +208,24 @@ func (s *Store) DiscardGroupCall(ctx context.Context, callID int64) error {
 	return err
 }
 
+func (s *Store) EditGroupCallParticipant(ctx context.Context, callID int64, peerType int16, peerID int64, muted *bool, vol *int32, raiseHand *bool) error {
+	if muted != nil {
+		_, _ = s.pool.Exec(ctx, `UPDATE group_call_participants SET muted = $4 WHERE call_id = $1 AND peer_type = $2 AND peer_id = $3`, callID, peerType, peerID, *muted)
+	}
+	if vol != nil {
+		_, _ = s.pool.Exec(ctx, `UPDATE group_call_participants SET volume = $4 WHERE call_id = $1 AND peer_type = $2 AND peer_id = $3`, callID, peerType, peerID, *vol)
+	}
+	if raiseHand != nil {
+		var rhr int64
+		if *raiseHand {
+			rhr = time.Now().UnixNano()
+		}
+		_, _ = s.pool.Exec(ctx, `UPDATE group_call_participants SET raise_hand_rating = $4 WHERE call_id = $1 AND peer_type = $2 AND peer_id = $3`, callID, peerType, peerID, rhr)
+	}
+	_, err := s.pool.Exec(ctx, `UPDATE group_calls SET version = version + 1 WHERE id = $1`, callID)
+	return err
+}
+
 // --- Stars & Gifts Ledger ---
 
 type StarsTransactionRow struct {

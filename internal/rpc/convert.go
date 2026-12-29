@@ -186,17 +186,27 @@ func resolveInputUserID(sc *session.SessionContext, u tl.InputUserClass) (int64,
 	}
 }
 
+type storedPollOption struct {
+	Option []byte `json:"option"`
+	Text   string `json:"text"`
+}
+
 type storedMediaMeta struct {
-	FileID     int64  `json:"file_id"`
-	AccessHash int64  `json:"access_hash"`
-	FileRef    []byte `json:"file_ref"`
-	MimeType   string `json:"mime_type"`
-	FileName   string `json:"file_name"`
-	Size       int64  `json:"size"`
-	Width      int32  `json:"width"`
-	Height     int32  `json:"height"`
-	DCID       int32  `json:"dc_id"`
-	Date       int32  `json:"date"`
+	FileID       int64              `json:"file_id"`
+	AccessHash   int64              `json:"access_hash"`
+	FileRef      []byte             `json:"file_ref"`
+	MimeType     string             `json:"mime_type"`
+	FileName     string             `json:"file_name"`
+	Size         int64              `json:"size"`
+	Width        int32              `json:"width"`
+	Height       int32              `json:"height"`
+	DCID         int32              `json:"dc_id"`
+	Date         int32              `json:"date"`
+	PollID       int64              `json:"poll_id,omitempty"`
+	PollQuestion string             `json:"poll_question,omitempty"`
+	PollAnswers  []storedPollOption `json:"poll_answers,omitempty"`
+	PollMulti    bool               `json:"poll_multi,omitempty"`
+	PollQuiz     bool               `json:"poll_quiz,omitempty"`
 }
 
 func fileRowToPhoto(f *store.FileRow) *tl.Photo {
@@ -283,6 +293,27 @@ func (r *Router) messageRowToTL(m store.MessageRow) tl.MessageClass {
 					DcId:          meta.DCID,
 					Attributes:    attrs,
 				},
+			}
+		}
+	} else if m.MediaType == "poll" {
+		var meta storedMediaMeta
+		if err := json.Unmarshal(m.MediaJSON, &meta); err == nil && meta.PollID != 0 {
+			ans := make([]tl.PollAnswerClass, 0, len(meta.PollAnswers))
+			for _, o := range meta.PollAnswers {
+				ans = append(ans, &tl.PollAnswer{
+					Text:   &tl.TextWithEntities{Text: o.Text},
+					Option: o.Option,
+				})
+			}
+			media = &tl.MessageMediaPoll{
+				Poll: &tl.Poll{
+					Id:             meta.PollID,
+					MultipleChoice: meta.PollMulti,
+					Quiz:           meta.PollQuiz,
+					Question:       &tl.TextWithEntities{Text: meta.PollQuestion},
+					Answers:        ans,
+				},
+				Results: &tl.PollResults{TotalVoters: tl.Ptr(int32(0))},
 			}
 		}
 	}

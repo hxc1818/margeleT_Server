@@ -76,6 +76,7 @@ func main() {
 		defer ref.Close()
 		router.SetReflector(ref)
 	}
+	go router.StartScheduler(ctx)
 	cov := router.Coverage()
 
 	_, edPriv, _ := ed25519.GenerateKey(rand.Reader)

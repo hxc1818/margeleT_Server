@@ -22,7 +22,7 @@ func (r *Router) registerBots() {
 	r.register(&tl.BotsGetBotMenuButtonRequest{}, r.botsGetBotMenuButton)
 	r.register(&tl.BotsSetBotBroadcastDefaultAdminRightsRequest{}, r.botsBoolOK)
 	r.register(&tl.BotsSetBotGroupDefaultAdminRightsRequest{}, r.botsBoolOK)
-	r.register(&tl.BotsSetBotInfoRequest{}, r.botsBoolOK)
+	r.register(&tl.BotsSetBotInfoRequest{}, r.botsSetBotInfo)
 	r.register(&tl.BotsGetBotInfoRequest{}, r.botsGetBotInfo)
 	r.register(&tl.BotsReorderUsernamesRequest{}, r.botsBoolOK)
 	r.register(&tl.BotsToggleUsernameRequest{}, r.botsBoolOK)
@@ -30,9 +30,9 @@ func (r *Router) registerBots() {
 	r.register(&tl.BotsAllowSendMessageRequest{}, r.botsEmptyUpdates)
 	r.register(&tl.BotsInvokeWebViewCustomMethodRequest{}, r.botsInvokeWebViewCustomMethod)
 	r.register(&tl.BotsGetPopularAppBotsRequest{}, r.botsGetPopularAppBots)
-	r.register(&tl.BotsAddPreviewMediaRequest{}, r.botsPreviewMedia)
-	r.register(&tl.BotsEditPreviewMediaRequest{}, r.botsPreviewMedia)
-	r.register(&tl.BotsDeletePreviewMediaRequest{}, r.botsBoolOK)
+	r.register(&tl.BotsAddPreviewMediaRequest{}, r.botsAddPreviewMedia)
+	r.register(&tl.BotsEditPreviewMediaRequest{}, r.botsEditPreviewMedia)
+	r.register(&tl.BotsDeletePreviewMediaRequest{}, r.botsDeletePreviewMedia)
 	r.register(&tl.BotsReorderPreviewMediasRequest{}, r.botsBoolOK)
 	r.register(&tl.BotsGetPreviewInfoRequest{}, r.botsGetPreviewInfo)
 	r.register(&tl.BotsGetPreviewMediasRequest{}, r.botsGetPreviewMedias)
@@ -55,8 +55,8 @@ func (r *Router) registerBots() {
 	r.register(&tl.BotsRemoveUsernameRequest{}, r.botsBoolOK)
 	r.register(&tl.BotsSetBotSettingsRequest{}, r.botsSetBotSettings)
 	r.register(&tl.BotsGetProfileWidgetQueryAnswerRequest{}, r.botsGetProfileWidgetQueryAnswer)
-	r.register(&tl.BotsEditProfileWidgetDataRequest{}, r.botsBoolOK)
-	r.register(&tl.BotsEditProfileWidgetChatDataRequest{}, r.botsBoolOK)
+	r.register(&tl.BotsEditProfileWidgetDataRequest{}, r.botsEditProfileWidgetData)
+	r.register(&tl.BotsEditProfileWidgetChatDataRequest{}, r.botsEditProfileWidgetChatData)
 	r.register(&tl.BotsGetProfileWidgetPublicDataRequest{}, r.botsGetProfileWidgetPublicData)
 }
 
@@ -130,6 +130,20 @@ func (r *Router) botsGetBotMenuButton(_ context.Context, sc *session.SessionCont
 	return &tl.BotMenuButtonDefault{}, nil
 }
 
+func (r *Router) botsSetBotInfo(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.BotsSetBotInfoRequest)
+	botID, _ := resolveInputUserID(sc, in.Bot)
+	if botID == 0 {
+		botID = uid
+	}
+	_ = r.store.UpdateBotInfo(ctx, botID, in.Name, in.About, in.Description)
+	return tl.FromBool(true), nil
+}
+
 func (r *Router) botsGetBotInfo(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
 	if _, err := requireAuth(sc); err != nil {
 		return nil, err
@@ -156,11 +170,94 @@ func (r *Router) botsGetPopularAppBots(_ context.Context, sc *session.SessionCon
 	return &tl.BotsPopularAppBots{}, nil
 }
 
-func (r *Router) botsPreviewMedia(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func previewMediaKeyAndJSON(ctx context.Context, r *Router, sc *session.SessionContext, uid int64, media tl.InputMediaClass) (string, []byte, tl.MessageMediaClass) {
+	var key string
+	var fileID int64
+	kind := "empty"
+	switch m := media.(type) {
+	case *tl.InputMediaUploadedPhoto:
+		if f, err := r.assembleInputFile(ctx, sc.AuthKeyID, uid, m.File, "photo", "image/jpeg"); err == nil && f != nil {
+			kind = "photo"
+			fileID = f.ID
+			key = fmt.Sprintf("file:%d", f.ID)
+		}
+	case *tl.InputMediaPhoto:
+		if ip, ok := m.Id.(*tl.InputPhoto); ok {
+			kind = "photo"
+			fileID = ip.Id
+			key = fmt.Sprintf("photo:%d", ip.Id)
+		}
+	case *tl.InputMediaDocument:
+		if id, ok := m.Id.(*tl.InputDocument); ok {
+			kind = "document"
+			fileID = id.Id
+			key = fmt.Sprintf("doc:%d", id.Id)
+		}
+	}
+	if key == "" {
+		key = fmt.Sprintf("pm:%d", mediaRandomSeq.Add(1))
+	}
+	raw, _ := json.Marshal(map[string]any{"kind": kind, "file_id": fileID, "key": key})
+	var tlMedia tl.MessageMediaClass = &tl.MessageMediaEmpty{}
+	if fileID != 0 {
+		if f, err := r.store.GetFileByID(ctx, fileID); err == nil && f != nil {
+			if kind == "photo" {
+				tlMedia = &tl.MessageMediaPhoto{Photo: fileRowToPhoto(f)}
+			} else {
+				tlMedia = &tl.MessageMediaDocument{Document: fileRowToDocument(f)}
+			}
+		}
+	}
+	return key, raw, tlMedia
+}
+
+func (r *Router) botsAddPreviewMedia(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.BotPreviewMedia{Date: int32(time.Now().Unix()), Media: &tl.MessageMediaEmpty{}}, nil
+	in := req.(*tl.BotsAddPreviewMediaRequest)
+	botID, _ := resolveInputUserID(sc, in.Bot)
+	if botID == 0 {
+		botID = uid
+	}
+	key, raw, tlMedia := previewMediaKeyAndJSON(ctx, r, sc, uid, in.Media)
+	_ = r.store.AddBotPreviewMedia(ctx, botID, in.LangCode, key, raw)
+	return &tl.BotPreviewMedia{Date: int32(time.Now().Unix()), Media: tlMedia}, nil
+}
+
+func (r *Router) botsEditPreviewMedia(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.BotsEditPreviewMediaRequest)
+	botID, _ := resolveInputUserID(sc, in.Bot)
+	if botID == 0 {
+		botID = uid
+	}
+	oldKey, _, _ := previewMediaKeyAndJSON(ctx, r, sc, uid, in.Media)
+	_ = r.store.DeleteBotPreviewMedia(ctx, botID, in.LangCode, oldKey)
+	newKey, raw, tlMedia := previewMediaKeyAndJSON(ctx, r, sc, uid, in.NewMedia)
+	_ = r.store.AddBotPreviewMedia(ctx, botID, in.LangCode, newKey, raw)
+	return &tl.BotPreviewMedia{Date: int32(time.Now().Unix()), Media: tlMedia}, nil
+}
+
+func (r *Router) botsDeletePreviewMedia(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.BotsDeletePreviewMediaRequest)
+	botID, _ := resolveInputUserID(sc, in.Bot)
+	if botID == 0 {
+		botID = uid
+	}
+	for _, m := range in.Media {
+		key, _, _ := previewMediaKeyAndJSON(ctx, r, sc, uid, m)
+		_ = r.store.DeleteBotPreviewMedia(ctx, botID, in.LangCode, key)
+	}
+	return tl.FromBool(true), nil
 }
 
 func (r *Router) botsGetPreviewInfo(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
@@ -170,11 +267,38 @@ func (r *Router) botsGetPreviewInfo(_ context.Context, sc *session.SessionContex
 	return &tl.BotsPreviewInfo{LangCodes: []string{"en"}}, nil
 }
 
-func (r *Router) botsGetPreviewMedias(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) botsGetPreviewMedias(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.VectorObject[tl.BotPreviewMediaClass]{}, nil
+	in := req.(*tl.BotsGetPreviewMediasRequest)
+	botID, _ := resolveInputUserID(sc, in.Bot)
+	if botID == 0 {
+		botID = uid
+	}
+	rows, _ := r.store.ListBotPreviewMedia(ctx, botID, "")
+	items := make([]tl.BotPreviewMediaClass, 0, len(rows))
+	now := int32(time.Now().Unix())
+	for _, raw := range rows {
+		var saved struct {
+			Kind   string `json:"kind"`
+			FileID int64  `json:"file_id"`
+		}
+		_ = json.Unmarshal(raw, &saved)
+		var tlMedia tl.MessageMediaClass = &tl.MessageMediaEmpty{}
+		if saved.FileID != 0 {
+			if f, err := r.store.GetFileByID(ctx, saved.FileID); err == nil && f != nil {
+				if saved.Kind == "photo" {
+					tlMedia = &tl.MessageMediaPhoto{Photo: fileRowToPhoto(f)}
+				} else {
+					tlMedia = &tl.MessageMediaDocument{Document: fileRowToDocument(f)}
+				}
+			}
+		}
+		items = append(items, &tl.BotPreviewMedia{Date: now, Media: tlMedia})
+	}
+	return &tl.VectorObject[tl.BotPreviewMediaClass]{Items: items}, nil
 }
 
 func (r *Router) botsGetAdminedBots(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
@@ -285,11 +409,46 @@ func (r *Router) botsGetProfileWidgetQueryAnswer(_ context.Context, sc *session.
 	return &tl.MessagesBotWidgetQueryAnswer{}, nil
 }
 
-func (r *Router) botsGetProfileWidgetPublicData(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) botsEditProfileWidgetData(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.MessagesWidgetPublicDataNotModified{Period: 60}, nil
+	in := req.(*tl.BotsEditProfileWidgetDataRequest)
+	_, _ = r.store.UpsertWidgetData(ctx, uid, uid, store.PeerTypeUser, uid, 0, in.PublicData, "")
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) botsEditProfileWidgetChatData(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.BotsEditProfileWidgetChatDataRequest)
+	targetID, _ := resolveInputUserID(sc, in.UserId)
+	_, _ = r.store.UpsertWidgetData(ctx, uid^targetID, uid, store.PeerTypeUser, targetID, 0, "", in.ChatData)
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) botsGetProfileWidgetPublicData(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.BotsGetProfileWidgetPublicDataRequest)
+	botID, _ := resolveInputUserID(sc, in.Bot)
+	if botID == 0 {
+		botID = uid
+	}
+	data, h, ok := r.store.GetWidgetPublicData(ctx, 0, 0, 0, botID)
+	if !ok || (in.Hash != 0 && in.Hash == h) {
+		return &tl.MessagesWidgetPublicDataNotModified{Period: 60}, nil
+	}
+	return &tl.MessagesWidgetPublicData{
+		Hash:   h,
+		Data:   data,
+		Period: 60,
+	}, nil
 }
 
 // handleBotMessageDelivery queues incoming messages into bot_updates and triggers @BotFather / @Stickers built-in responses.

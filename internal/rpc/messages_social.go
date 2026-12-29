@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -27,7 +28,7 @@ func (r *Router) registerMessagesSocial() {
 	r.register(&tl.MessagesGetUnreadReactionsRequest{}, r.messagesEmptyMessages)
 	r.register(&tl.MessagesReadReactionsRequest{}, r.messagesEmptyAffectedHistory)
 	r.register(&tl.MessagesGetSavedReactionTagsRequest{}, r.messagesGetSavedReactionTags)
-	r.register(&tl.MessagesUpdateSavedReactionTagRequest{}, r.messagesBoolOK)
+	r.register(&tl.MessagesUpdateSavedReactionTagRequest{}, r.messagesUpdateSavedReactionTag)
 	r.register(&tl.MessagesGetDefaultTagReactionsRequest{}, r.messagesGetDefaultTagReactions)
 	r.register(&tl.MessagesSendPaidReactionRequest{}, r.messagesSendPaidReaction)
 	r.register(&tl.MessagesTogglePaidReactionPrivacyRequest{}, r.messagesBoolOK)
@@ -40,7 +41,7 @@ func (r *Router) registerMessagesSocial() {
 	r.register(&tl.MessagesGetPollResultsRequest{}, r.messagesGetPollResults)
 	r.register(&tl.MessagesGetPollVotesRequest{}, r.messagesGetPollVotes)
 	r.register(&tl.MessagesAddPollAnswerRequest{}, r.messagesAddPollAnswer)
-	r.register(&tl.MessagesDeletePollAnswerRequest{}, r.messagesEmptyUpdates)
+	r.register(&tl.MessagesDeletePollAnswerRequest{}, r.messagesDeletePollAnswer)
 	r.register(&tl.MessagesGetUnreadPollVotesRequest{}, r.messagesEmptyMessages)
 	r.register(&tl.MessagesReadPollVotesRequest{}, r.messagesEmptyAffectedHistory)
 
@@ -55,8 +56,8 @@ func (r *Router) registerMessagesSocial() {
 	r.register(&tl.MessagesDeleteExportedChatInviteRequest{}, r.messagesDeleteExportedChatInvite)
 	r.register(&tl.MessagesGetAdminsWithInvitesRequest{}, r.messagesGetAdminsWithInvites)
 	r.register(&tl.MessagesGetChatInviteImportersRequest{}, r.messagesGetChatInviteImporters)
-	r.register(&tl.MessagesHideChatJoinRequestRequest{}, r.messagesEmptyUpdates)
-	r.register(&tl.MessagesHideAllChatJoinRequestsRequest{}, r.messagesEmptyUpdates)
+	r.register(&tl.MessagesHideChatJoinRequestRequest{}, r.messagesHideChatJoinRequest)
+	r.register(&tl.MessagesHideAllChatJoinRequestsRequest{}, r.messagesHideAllChatJoinRequests)
 
 	// Dialog Filters, Pins & Drafts (11 including upgraded getDialogFilters)
 	r.register(&tl.MessagesGetDialogFiltersRequest{}, r.messagesGetDialogFilters)
@@ -65,18 +66,18 @@ func (r *Router) registerMessagesSocial() {
 	r.register(&tl.MessagesToggleDialogFilterTagsRequest{}, r.messagesBoolOK)
 	r.register(&tl.MessagesToggleDialogPinRequest{}, r.messagesToggleDialogPin)
 	r.register(&tl.MessagesReorderPinnedDialogsRequest{}, r.messagesBoolOK)
-	r.register(&tl.MessagesMarkDialogUnreadRequest{}, r.messagesBoolOK)
+	r.register(&tl.MessagesMarkDialogUnreadRequest{}, r.messagesMarkDialogUnread)
 	r.register(&tl.MessagesGetDialogUnreadMarksRequest{}, r.messagesGetDialogUnreadMarks)
 	r.register(&tl.MessagesSaveDraftRequest{}, r.messagesSaveDraft)
-	r.register(&tl.MessagesGetAllDraftsRequest{}, r.messagesEmptyUpdates)
+	r.register(&tl.MessagesGetAllDraftsRequest{}, r.messagesGetAllDrafts)
 	r.register(&tl.MessagesClearAllDraftsRequest{}, r.messagesClearAllDrafts)
 
 	// Forum Topics (7)
 	r.register(&tl.MessagesCreateForumTopicRequest{}, r.messagesCreateForumTopic)
-	r.register(&tl.MessagesEditForumTopicRequest{}, r.messagesEmptyUpdates)
+	r.register(&tl.MessagesEditForumTopicRequest{}, r.messagesEditForumTopic)
 	r.register(&tl.MessagesGetForumTopicsRequest{}, r.messagesGetForumTopics)
 	r.register(&tl.MessagesGetForumTopicsByIDRequest{}, r.messagesGetForumTopicsByID)
-	r.register(&tl.MessagesUpdatePinnedForumTopicRequest{}, r.messagesEmptyUpdates)
+	r.register(&tl.MessagesUpdatePinnedForumTopicRequest{}, r.messagesUpdatePinnedForumTopic)
 	r.register(&tl.MessagesReorderPinnedForumTopicsRequest{}, r.messagesEmptyUpdates)
 	r.register(&tl.MessagesDeleteTopicHistoryRequest{}, r.messagesDeleteTopicHistory)
 
@@ -84,19 +85,19 @@ func (r *Router) registerMessagesSocial() {
 	r.register(&tl.MessagesSendMultiMediaRequest{}, r.messagesSendMultiMedia)
 	r.register(&tl.MessagesGetScheduledHistoryRequest{}, r.messagesGetScheduledHistory)
 	r.register(&tl.MessagesGetScheduledMessagesRequest{}, r.messagesGetScheduledMessages)
-	r.register(&tl.MessagesSendScheduledMessagesRequest{}, r.messagesEmptyUpdates)
-	r.register(&tl.MessagesDeleteScheduledMessagesRequest{}, r.messagesEmptyUpdates)
+	r.register(&tl.MessagesSendScheduledMessagesRequest{}, r.messagesSendScheduledMessages)
+	r.register(&tl.MessagesDeleteScheduledMessagesRequest{}, r.messagesDeleteScheduledMessages)
 	r.register(&tl.MessagesUpdatePinnedMessageRequest{}, r.messagesUpdatePinnedMessage)
-	r.register(&tl.MessagesUnpinAllMessagesRequest{}, r.messagesEmptyAffectedHistory)
+	r.register(&tl.MessagesUnpinAllMessagesRequest{}, r.messagesUnpinAllMessages)
 	r.register(&tl.MessagesEditChatPhotoRequest{}, r.messagesEditChatPhoto)
-	r.register(&tl.MessagesEditChatAdminRequest{}, r.messagesBoolOK)
+	r.register(&tl.MessagesEditChatAdminRequest{}, r.messagesEditChatAdmin)
 	r.register(&tl.MessagesMigrateChatRequest{}, r.messagesMigrateChat)
 	r.register(&tl.MessagesEditChatAboutRequest{}, r.messagesEditChatAbout)
-	r.register(&tl.MessagesEditChatDefaultBannedRightsRequest{}, r.messagesEmptyUpdates)
-	r.register(&tl.MessagesDeleteChatRequest{}, r.messagesBoolOK)
-	r.register(&tl.MessagesEditChatCreatorRequest{}, r.messagesEmptyUpdates)
+	r.register(&tl.MessagesEditChatDefaultBannedRightsRequest{}, r.messagesEditChatDefaultBannedRights)
+	r.register(&tl.MessagesDeleteChatRequest{}, r.messagesDeleteChat)
+	r.register(&tl.MessagesEditChatCreatorRequest{}, r.messagesEditChatCreator)
 	r.register(&tl.MessagesGetFutureChatCreatorAfterLeaveRequest{}, r.messagesGetFutureChatCreatorAfterLeave)
-	r.register(&tl.MessagesEditChatParticipantRankRequest{}, r.messagesEmptyUpdates)
+	r.register(&tl.MessagesEditChatParticipantRankRequest{}, r.messagesEditChatParticipantRank)
 
 	// AI & Transcription (10)
 	r.register(&tl.MessagesTranslateTextRequest{}, r.messagesTranslateText)
@@ -262,11 +263,47 @@ func (r *Router) messagesClearRecentReactions(ctx context.Context, sc *session.S
 	return tl.FromBool(true), nil
 }
 
-func (r *Router) messagesGetSavedReactionTags(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) messagesGetSavedReactionTags(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.MessagesSavedReactionTags{Hash: 1}, nil
+	_ = req.(*tl.MessagesGetSavedReactionTagsRequest)
+	m, _ := r.store.ListSavedReactionTags(ctx, uid)
+	tags := make([]tl.SavedReactionTagClass, 0, len(m))
+	for k, title := range m {
+		var tp *string
+		if title != "" {
+			t := title
+			tp = &t
+		}
+		tags = append(tags, &tl.SavedReactionTag{
+			Reaction: keyToTLReaction(k),
+			Title:    tp,
+			Count:    1,
+		})
+	}
+	return &tl.MessagesSavedReactionTags{Tags: tags, Hash: int64(len(tags) + 1)}, nil
+}
+
+func (r *Router) messagesUpdateSavedReactionTag(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.MessagesUpdateSavedReactionTagRequest)
+	title := ""
+	if in.Title != nil {
+		title = *in.Title
+	}
+	_ = r.store.SetSavedReactionTag(ctx, uid, reactionToKey(in.Reaction), title)
+	if r.bus != nil {
+		r.bus.PublishToUser(uid, sc.AuthKeyID, &tl.UpdateShort{
+			Update: &tl.UpdateSavedReactionTags{},
+			Date:   int32(time.Now().Unix()),
+		})
+	}
+	return tl.FromBool(true), nil
 }
 
 func (r *Router) messagesGetDefaultTagReactions(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
@@ -306,6 +343,129 @@ func (r *Router) messagesSendPaidReaction(ctx context.Context, sc *session.Sessi
 	}, nil
 }
 
+func (r *Router) resolvePollID(ctx context.Context, uid int64, pt int16, pid int64, msgID int32) int64 {
+	if pt == store.PeerTypeChannel {
+		if rows, err := r.store.GetChannelMessagesByIDs(ctx, pid, []int32{msgID}); err == nil && len(rows) > 0 {
+			var meta storedMediaMeta
+			if json.Unmarshal(rows[0].MediaJSON, &meta) == nil && meta.PollID != 0 {
+				return meta.PollID
+			}
+		}
+	} else {
+		if rows, err := r.store.GetMessagesByIDs(ctx, uid, []int32{msgID}); err == nil && len(rows) > 0 {
+			var meta storedMediaMeta
+			if json.Unmarshal(rows[0].MediaJSON, &meta) == nil && meta.PollID != 0 {
+				return meta.PollID
+			}
+		}
+	}
+	if p, err := r.store.GetPollByMessage(ctx, pt, pid, msgID); err == nil && p != nil {
+		return p.ID
+	}
+	return int64(pt)<<48 | (pid << 24) | int64(msgID)
+}
+
+func (r *Router) buildPollAndResults(ctx context.Context, pollID, viewerID int64) (tl.PollClass, *tl.PollResults) {
+	p, _ := r.store.GetPoll(ctx, pollID)
+	votes, _ := r.store.ListPollVotes(ctx, pollID)
+
+	counts := map[string]int32{}
+	chosen := map[string]bool{}
+	var totalVoters int32
+	var recent []tl.PeerClass
+	optVoters := map[string][]tl.PeerClass{}
+
+	for _, v := range votes {
+		if len(v.Options) > 0 {
+			totalVoters++
+			if len(recent) < 3 {
+				recent = append(recent, &tl.PeerUser{UserId: v.UserID})
+			}
+		}
+		for _, opt := range v.Options {
+			counts[opt]++
+			if v.UserID == viewerID {
+				chosen[opt] = true
+			}
+			if len(optVoters[opt]) < 3 {
+				optVoters[opt] = append(optVoters[opt], &tl.PeerUser{UserId: v.UserID})
+			}
+		}
+	}
+
+	var opts []storedPollOption
+	var pollTL tl.PollClass
+	if p != nil {
+		_ = json.Unmarshal(p.OptionsJSON, &opts)
+		answers := make([]tl.PollAnswerClass, 0, len(opts))
+		for _, o := range opts {
+			answers = append(answers, &tl.PollAnswer{
+				Text:   &tl.TextWithEntities{Text: o.Text},
+				Option: o.Option,
+			})
+		}
+		pollTL = &tl.Poll{
+			Id:             p.ID,
+			Closed:         p.Closed,
+			PublicVoters:   true,
+			MultipleChoice: p.MultipleChoice,
+			Quiz:           p.Quiz,
+			Question:       &tl.TextWithEntities{Text: p.Question},
+			Answers:        answers,
+		}
+	}
+
+	var voters []tl.PollAnswerVotersClass
+	seen := map[string]bool{}
+	for _, o := range opts {
+		k := string(o.Option)
+		seen[k] = true
+		cnt := counts[k]
+		var rec *[]tl.PeerClass
+		if len(optVoters[k]) > 0 {
+			s := optVoters[k]
+			rec = &s
+		}
+		voters = append(voters, &tl.PollAnswerVoters{
+			Chosen:       chosen[k],
+			Option:       o.Option,
+			Voters:       tl.Ptr(cnt),
+			RecentVoters: rec,
+		})
+	}
+	for k, cnt := range counts {
+		if seen[k] {
+			continue
+		}
+		voters = append(voters, &tl.PollAnswerVoters{
+			Chosen: chosen[k],
+			Option: []byte(k),
+			Voters: tl.Ptr(cnt),
+		})
+	}
+	var resPtr *[]tl.PollAnswerVotersClass
+	if len(voters) > 0 {
+		resPtr = &voters
+	}
+	var recPtr *[]tl.PeerClass
+	if len(recent) > 0 {
+		recPtr = &recent
+	}
+	var solPtr *string
+	if p != nil && p.Solution != "" {
+		s := p.Solution
+		solPtr = &s
+	}
+	results := &tl.PollResults{
+		CanViewStats: true,
+		Results:      resPtr,
+		TotalVoters:  tl.Ptr(totalVoters),
+		RecentVoters: recPtr,
+		Solution:     solPtr,
+	}
+	return pollTL, results
+}
+
 func (r *Router) messagesSendVote(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
 	uid, err := requireAuth(sc)
 	if err != nil {
@@ -320,66 +480,165 @@ func (r *Router) messagesSendVote(ctx context.Context, sc *session.SessionContex
 	for _, o := range in.Options {
 		opts = append(opts, string(o))
 	}
-	pollID := int64(pt)<<48 | (pid << 24) | int64(in.MsgId)
+	pollID := r.resolvePollID(ctx, uid, pt, pid, in.MsgId)
 	_ = r.store.VotePoll(ctx, pollID, uid, opts)
-	voters := make([]tl.PollAnswerVotersClass, 0, len(in.Options))
-	for _, o := range in.Options {
-		voters = append(voters, &tl.PollAnswerVoters{Chosen: true, Option: o, Voters: tl.Ptr(int32(1))})
-	}
+	pollTL, results := r.buildPollAndResults(ctx, pollID, uid)
 	return &tl.Updates{
 		Updates: []tl.UpdateClass{
 			&tl.UpdateMessagePoll{
 				Peer:    peerToTL(pt, pid),
 				MsgId:   tl.Ptr(in.MsgId),
 				PollId:  pollID,
-				Results: &tl.PollResults{Results: &voters, TotalVoters: tl.Ptr(int32(1))},
+				Poll:    pollTL,
+				Results: results,
 			},
 		},
 		Date: int32(time.Now().Unix()),
 	}, nil
 }
 
-func (r *Router) messagesGetPollResults(_ context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) messagesGetPollResults(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
 	in := req.(*tl.MessagesGetPollResultsRequest)
 	pt, pid, _ := resolveInputPeer(sc, in.Peer)
-	pollID := int64(pt)<<48 | (pid << 24) | int64(in.MsgId)
+	pollID := r.resolvePollID(ctx, uid, pt, pid, in.MsgId)
+	pollTL, results := r.buildPollAndResults(ctx, pollID, uid)
 	return &tl.Updates{
 		Updates: []tl.UpdateClass{
 			&tl.UpdateMessagePoll{
 				Peer:    peerToTL(pt, pid),
 				MsgId:   tl.Ptr(in.MsgId),
 				PollId:  pollID,
-				Results: &tl.PollResults{TotalVoters: tl.Ptr(int32(0))},
+				Poll:    pollTL,
+				Results: results,
 			},
 		},
 		Date: int32(time.Now().Unix()),
 	}, nil
 }
 
-func (r *Router) messagesGetPollVotes(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) messagesGetPollVotes(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.MessagesVotesList{}, nil
+	in := req.(*tl.MessagesGetPollVotesRequest)
+	pt, pid, _ := resolveInputPeer(sc, in.Peer)
+	pollID := r.resolvePollID(ctx, uid, pt, pid, in.Id)
+	rows, _ := r.store.ListPollVotes(ctx, pollID)
+	var filterOpt string
+	if in.Option != nil {
+		filterOpt = string(*in.Option)
+	}
+	votes := make([]tl.MessagePeerVoteClass, 0, len(rows))
+	var users []tl.UserClass
+	seenUser := map[int64]bool{}
+	for _, row := range rows {
+		for _, opt := range row.Options {
+			if filterOpt != "" && opt != filterOpt {
+				continue
+			}
+			votes = append(votes, &tl.MessagePeerVote{
+				Peer:   &tl.PeerUser{UserId: row.UserID},
+				Option: []byte(opt),
+				Date:   int32(row.Date.Unix()),
+			})
+			if !seenUser[row.UserID] {
+				seenUser[row.UserID] = true
+				if u, _ := r.store.GetUserByID(ctx, row.UserID); u != nil {
+					users = append(users, r.userToTL(ctx, u, uid))
+				}
+			}
+		}
+	}
+	return &tl.MessagesVotesList{
+		Count: int32(len(votes)),
+		Votes: votes,
+		Users: users,
+	}, nil
 }
 
-func (r *Router) messagesAddPollAnswer(_ context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) messagesAddPollAnswer(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
 	in := req.(*tl.MessagesAddPollAnswerRequest)
 	pt, pid, _ := resolveInputPeer(sc, in.Peer)
-	pollID := int64(pt)<<48 | (pid << 24) | int64(in.MsgId)
+	pollID := r.resolvePollID(ctx, uid, pt, pid, in.MsgId)
+	if p, _ := r.store.GetPoll(ctx, pollID); p != nil {
+		var opts []storedPollOption
+		_ = json.Unmarshal(p.OptionsJSON, &opts)
+		ansText := ""
+		var ansOpt []byte
+		switch a := in.Answer.(type) {
+		case *tl.InputPollAnswer:
+			if tw, ok := a.Text.(*tl.TextWithEntities); ok {
+				ansText = tw.Text
+			}
+			ansOpt = []byte(fmt.Sprintf("%d", len(opts)))
+		case *tl.PollAnswer:
+			if tw, ok := a.Text.(*tl.TextWithEntities); ok {
+				ansText = tw.Text
+			}
+			ansOpt = a.Option
+		}
+		if len(ansOpt) == 0 {
+			ansOpt = []byte(fmt.Sprintf("%d", len(opts)))
+		}
+		opts = append(opts, storedPollOption{Option: ansOpt, Text: ansText})
+		if b, merr := json.Marshal(opts); merr == nil {
+			_ = r.store.UpdatePollOptions(ctx, pollID, b)
+		}
+	}
+	pollTL, results := r.buildPollAndResults(ctx, pollID, uid)
 	return &tl.Updates{
 		Updates: []tl.UpdateClass{
 			&tl.UpdateMessagePoll{
 				Peer:    peerToTL(pt, pid),
 				MsgId:   tl.Ptr(in.MsgId),
 				PollId:  pollID,
-				Results: &tl.PollResults{TotalVoters: tl.Ptr(int32(0))},
+				Poll:    pollTL,
+				Results: results,
+			},
+		},
+		Date: int32(time.Now().Unix()),
+	}, nil
+}
+
+func (r *Router) messagesDeletePollAnswer(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.MessagesDeletePollAnswerRequest)
+	pt, pid, _ := resolveInputPeer(sc, in.Peer)
+	pollID := r.resolvePollID(ctx, uid, pt, pid, in.MsgId)
+	if p, _ := r.store.GetPoll(ctx, pollID); p != nil {
+		var opts []storedPollOption
+		_ = json.Unmarshal(p.OptionsJSON, &opts)
+		kept := make([]storedPollOption, 0, len(opts))
+		for _, o := range opts {
+			if string(o.Option) != string(in.Option) {
+				kept = append(kept, o)
+			}
+		}
+		if b, merr := json.Marshal(kept); merr == nil {
+			_ = r.store.UpdatePollOptions(ctx, pollID, b)
+		}
+	}
+	pollTL, results := r.buildPollAndResults(ctx, pollID, uid)
+	return &tl.Updates{
+		Updates: []tl.UpdateClass{
+			&tl.UpdateMessagePoll{
+				Peer:    peerToTL(pt, pid),
+				MsgId:   tl.Ptr(in.MsgId),
+				PollId:  pollID,
+				Poll:    pollTL,
+				Results: results,
 			},
 		},
 		Date: int32(time.Now().Unix()),
@@ -516,6 +775,10 @@ func (r *Router) messagesImportChatInvite(ctx context.Context, sc *session.Sessi
 	if row == nil || row.Revoked {
 		return nil, &session.RPCError{Code: 400, Message: "INVITE_HASH_INVALID"}
 	}
+	if row.RequestNeeded {
+		_ = r.store.CreateJoinRequest(ctx, row.PeerType, row.PeerID, uid, row.Link, "")
+		return nil, &session.RPCError{Code: 400, Message: "INVITE_REQUEST_SENT"}
+	}
 	now := int32(time.Now().Unix())
 	var chats []tl.ChatClass
 	if row.PeerType == store.PeerTypeChannel {
@@ -624,11 +887,135 @@ func (r *Router) messagesGetAdminsWithInvites(ctx context.Context, sc *session.S
 	}, nil
 }
 
-func (r *Router) messagesGetChatInviteImporters(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) messagesGetChatInviteImporters(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.MessagesChatInviteImporters{}, nil
+	in := req.(*tl.MessagesGetChatInviteImportersRequest)
+	pt, pid, err := resolveInputPeer(sc, in.Peer)
+	if err != nil {
+		return nil, err
+	}
+	status := "approved"
+	if in.Requested {
+		status = "pending"
+	}
+	limit := int(in.Limit)
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, _ := r.store.ListJoinRequests(ctx, pt, pid, status, limit)
+	importers := make([]tl.ChatInviteImporterClass, 0, len(rows))
+	users := make([]tl.UserClass, 0, len(rows))
+	seen := map[int64]bool{}
+	for _, row := range rows {
+		if in.Link != nil && *in.Link != "" && row.Link != *in.Link {
+			continue
+		}
+		var aboutPtr *string
+		if row.About != "" {
+			a := row.About
+			aboutPtr = &a
+		}
+		var approvedBy *int64
+		if row.Status == "approved" {
+			approvedBy = tl.Ptr(uid)
+		}
+		importers = append(importers, &tl.ChatInviteImporter{
+			Requested:  row.Status == "pending",
+			UserId:     row.UserID,
+			Date:       int32(row.Date.Unix()),
+			About:      aboutPtr,
+			ApprovedBy: approvedBy,
+		})
+		if !seen[row.UserID] {
+			seen[row.UserID] = true
+			if u, _ := r.store.GetUserByID(ctx, row.UserID); u != nil {
+				users = append(users, r.userToTL(ctx, u, uid))
+			}
+		}
+	}
+	return &tl.MessagesChatInviteImporters{
+		Count:     int32(len(importers)),
+		Importers: importers,
+		Users:     users,
+	}, nil
+}
+
+func (r *Router) messagesHideChatJoinRequest(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.MessagesHideChatJoinRequestRequest)
+	pt, pid, err := resolveInputPeer(sc, in.Peer)
+	if err != nil {
+		return nil, err
+	}
+	targetUID, err := resolveInputUserID(sc, in.UserId)
+	if err != nil {
+		return nil, err
+	}
+	_ = r.store.ResolveJoinRequest(ctx, pt, pid, targetUID, in.Approved)
+	if in.Approved {
+		if pt == store.PeerTypeChannel {
+			_ = r.store.JoinChannel(ctx, pid, targetUID, uid)
+		} else if pt == store.PeerTypeChat {
+			_ = r.store.AddChatUser(ctx, pid, targetUID, uid)
+		}
+	}
+	pending, _ := r.store.ListJoinRequests(ctx, pt, pid, "pending", 10)
+	recentIDs := make([]int64, 0, len(pending))
+	for _, p := range pending {
+		recentIDs = append(recentIDs, p.UserID)
+	}
+	return &tl.Updates{
+		Updates: []tl.UpdateClass{
+			&tl.UpdatePendingJoinRequests{
+				Peer:             peerToTL(pt, pid),
+				RequestsPending:  int32(len(pending)),
+				RecentRequesters: recentIDs,
+			},
+		},
+		Date: int32(time.Now().Unix()),
+	}, nil
+}
+
+func (r *Router) messagesHideAllChatJoinRequests(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.MessagesHideAllChatJoinRequestsRequest)
+	pt, pid, err := resolveInputPeer(sc, in.Peer)
+	if err != nil {
+		return nil, err
+	}
+	pending, _ := r.store.ListJoinRequests(ctx, pt, pid, "pending", 500)
+	for _, p := range pending {
+		if in.Link != nil && *in.Link != "" && p.Link != *in.Link {
+			continue
+		}
+		_ = r.store.ResolveJoinRequest(ctx, pt, pid, p.UserID, in.Approved)
+		if in.Approved {
+			if pt == store.PeerTypeChannel {
+				_ = r.store.JoinChannel(ctx, pid, p.UserID, uid)
+			} else if pt == store.PeerTypeChat {
+				_ = r.store.AddChatUser(ctx, pid, p.UserID, uid)
+			}
+		}
+	}
+	return &tl.Updates{
+		Updates: []tl.UpdateClass{
+			&tl.UpdatePendingJoinRequests{
+				Peer:             peerToTL(pt, pid),
+				RequestsPending:  0,
+				RecentRequesters: nil,
+			},
+		},
+		Date: int32(time.Now().Unix()),
+	}, nil
 }
 
 func (r *Router) messagesGetDialogFilters(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
@@ -716,11 +1103,49 @@ func (r *Router) messagesToggleDialogPin(ctx context.Context, sc *session.Sessio
 	return tl.FromBool(true), nil
 }
 
-func (r *Router) messagesGetDialogUnreadMarks(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) messagesMarkDialogUnread(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.VectorObject[tl.DialogPeerClass]{}, nil
+	in := req.(*tl.MessagesMarkDialogUnreadRequest)
+	if idp, ok := in.Peer.(*tl.InputDialogPeer); ok {
+		pt, pid, perr := resolveInputPeer(sc, idp.Peer)
+		if perr == nil {
+			_ = r.store.SetDialogUnreadMark(ctx, uid, pt, pid, in.Unread)
+			if r.bus != nil {
+				r.bus.PublishToUser(uid, sc.AuthKeyID, &tl.UpdateShort{
+					Update: &tl.UpdateDialogUnreadMark{
+						Unread: in.Unread,
+						Peer:   &tl.DialogPeer{Peer: peerToTL(pt, pid)},
+					},
+					Date: int32(time.Now().Unix()),
+				})
+			}
+		}
+	}
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) messagesGetDialogUnreadMarks(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	kvs, _ := r.store.ListKV(ctx, uid, "dialog_unread_mark")
+	items := make([]tl.DialogPeerClass, 0, len(kvs))
+	for k := range kvs {
+		parts := strings.SplitN(k, ":", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		pt, err1 := strconv.ParseInt(parts[0], 10, 16)
+		pid, err2 := strconv.ParseInt(parts[1], 10, 64)
+		if err1 == nil && err2 == nil {
+			items = append(items, &tl.DialogPeer{Peer: peerToTL(int16(pt), pid)})
+		}
+	}
+	return &tl.VectorObject[tl.DialogPeerClass]{Items: items}, nil
 }
 
 func (r *Router) messagesSaveDraft(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -734,6 +1159,31 @@ func (r *Router) messagesSaveDraft(ctx context.Context, sc *session.SessionConte
 		_ = r.store.SaveDraft(ctx, uid, pt, pid, in.Message)
 	}
 	return tl.FromBool(true), nil
+}
+
+func (r *Router) messagesGetAllDrafts(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	dialogs, _ := r.store.GetDialogs(ctx, uid, 100)
+	upds := make([]tl.UpdateClass, 0)
+	for _, d := range dialogs {
+		if d.DraftText == "" {
+			continue
+		}
+		upds = append(upds, &tl.UpdateDraftMessage{
+			Peer: peerToTL(d.PeerType, d.PeerID),
+			Draft: &tl.DraftMessage{
+				Message: d.DraftText,
+				Date:    int32(d.UpdatedAt.Unix()),
+			},
+		})
+	}
+	return &tl.Updates{
+		Updates: upds,
+		Date:    int32(time.Now().Unix()),
+	}, nil
 }
 
 func (r *Router) messagesClearAllDrafts(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
@@ -795,6 +1245,51 @@ func (r *Router) messagesCreateForumTopic(ctx context.Context, sc *session.Sessi
 			&tl.UpdateMessageID{Id: row.TopicID, RandomId: in.RandomId},
 		},
 		Date: now,
+	}, nil
+}
+
+func (r *Router) messagesEditForumTopic(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	in := req.(*tl.MessagesEditForumTopicRequest)
+	pt, pid, err := resolveInputPeer(sc, in.Peer)
+	if err != nil || pt != store.PeerTypeChannel {
+		return nil, &session.RPCError{Code: 400, Message: "CHANNEL_INVALID"}
+	}
+	var closedPtr, hiddenPtr *bool
+	if in.Closed != nil {
+		b := tl.IsTrue(in.Closed)
+		closedPtr = &b
+	}
+	if in.Hidden != nil {
+		b := tl.IsTrue(in.Hidden)
+		hiddenPtr = &b
+	}
+	_ = r.store.EditForumTopic(ctx, pid, in.TopicId, in.Title, in.IconEmojiId, closedPtr, hiddenPtr)
+	return &tl.Updates{Date: int32(time.Now().Unix())}, nil
+}
+
+func (r *Router) messagesUpdatePinnedForumTopic(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	in := req.(*tl.MessagesUpdatePinnedForumTopicRequest)
+	pt, pid, err := resolveInputPeer(sc, in.Peer)
+	if err != nil || pt != store.PeerTypeChannel {
+		return nil, &session.RPCError{Code: 400, Message: "CHANNEL_INVALID"}
+	}
+	pinned := tl.IsTrue(in.Pinned)
+	_ = r.store.SetForumTopicPinned(ctx, pid, in.TopicId, pinned)
+	return &tl.Updates{
+		Updates: []tl.UpdateClass{
+			&tl.UpdatePinnedForumTopic{
+				Pinned:  pinned,
+				Peer:    &tl.PeerChannel{ChannelId: pid},
+				TopicId: in.TopicId,
+			},
+		},
+		Date: int32(time.Now().Unix()),
 	}, nil
 }
 
@@ -964,9 +1459,62 @@ func (r *Router) messagesGetScheduledMessages(ctx context.Context, sc *session.S
 	return &tl.MessagesMessages{Messages: msgs, Chats: chats, Users: users}, nil
 }
 
-func (r *Router) messagesUpdatePinnedMessage(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+func (r *Router) messagesSendScheduledMessages(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
 	uid, err := requireAuth(sc)
 	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.MessagesSendScheduledMessagesRequest)
+	pt, pid, err := resolveInputPeer(sc, in.Peer)
+	if err != nil {
+		return nil, err
+	}
+	rows, _ := r.store.GetScheduledMessagesByIDs(ctx, uid, pt, pid, in.Id)
+	var allUpdates []tl.UpdateClass
+	for i, row := range rows {
+		rnd := time.Now().UnixNano() + int64(row.MsgID) + int64(i)
+		res, derr := r.deliverMessage(ctx, sc, uid, pt, pid, rnd, row.Message, "", nil, 0)
+		if derr == nil {
+			if upd, ok := res.(*tl.Updates); ok {
+				allUpdates = append(allUpdates, upd.Updates...)
+			}
+		}
+	}
+	_ = r.store.MarkScheduledSent(ctx, uid, pt, pid, in.Id)
+	allUpdates = append(allUpdates, &tl.UpdateDeleteScheduledMessages{
+		Peer:     peerToTL(pt, pid),
+		Messages: in.Id,
+	})
+	return &tl.Updates{
+		Updates: allUpdates,
+		Date:    int32(time.Now().Unix()),
+	}, nil
+}
+
+func (r *Router) messagesDeleteScheduledMessages(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.MessagesDeleteScheduledMessagesRequest)
+	pt, pid, err := resolveInputPeer(sc, in.Peer)
+	if err != nil {
+		return nil, err
+	}
+	_ = r.store.DeleteScheduledMessages(ctx, uid, pt, pid, in.Id)
+	return &tl.Updates{
+		Updates: []tl.UpdateClass{
+			&tl.UpdateDeleteScheduledMessages{
+				Peer:     peerToTL(pt, pid),
+				Messages: in.Id,
+			},
+		},
+		Date: int32(time.Now().Unix()),
+	}, nil
+}
+
+func (r *Router) messagesUpdatePinnedMessage(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
 		return nil, err
 	}
 	in := req.(*tl.MessagesUpdatePinnedMessageRequest)
@@ -974,26 +1522,69 @@ func (r *Router) messagesUpdatePinnedMessage(ctx context.Context, sc *session.Se
 	if err != nil {
 		return nil, err
 	}
-	_ = r.store.SetKV(ctx, uid, "pinned_msg", fmt.Sprintf("%d:%d", pt, pid), map[string]any{"msg_id": in.Id, "pinned": !in.Unpin})
+	pinned := !in.Unpin
+	_ = r.store.SetMessagePinned(ctx, pt, pid, in.Id, pinned)
+	var upd tl.UpdateClass
+	if pt == store.PeerTypeChannel {
+		upd = &tl.UpdatePinnedChannelMessages{
+			Pinned:    pinned,
+			ChannelId: pid,
+			Messages:  []int32{in.Id},
+			Pts:       1,
+			PtsCount:  1,
+		}
+	} else {
+		upd = &tl.UpdatePinnedMessages{
+			Pinned:   pinned,
+			Peer:     peerToTL(pt, pid),
+			Messages: []int32{in.Id},
+			Pts:      1,
+			PtsCount: 1,
+		}
+	}
 	return &tl.Updates{
-		Updates: []tl.UpdateClass{
-			&tl.UpdatePinnedMessages{
-				Pinned:   !in.Unpin,
-				Peer:     peerToTL(pt, pid),
-				Messages: []int32{in.Id},
-				Pts:      1,
-				PtsCount: 1,
-			},
-		},
-		Date: int32(time.Now().Unix()),
+		Updates: []tl.UpdateClass{upd},
+		Date:    int32(time.Now().Unix()),
+	}, nil
+}
+
+func (r *Router) messagesUnpinAllMessages(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	in := req.(*tl.MessagesUnpinAllMessagesRequest)
+	pt, pid, err := resolveInputPeer(sc, in.Peer)
+	if err != nil {
+		return nil, err
+	}
+	cnt, _ := r.store.UnpinAllMessages(ctx, pt, pid)
+	return &tl.MessagesAffectedHistory{
+		Pts:      1,
+		PtsCount: cnt,
+		Offset:   0,
 	}, nil
 }
 
 func (r *Router) messagesEditChatPhoto(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
 	in := req.(*tl.MessagesEditChatPhotoRequest)
+	switch p := in.Photo.(type) {
+	case *tl.InputChatUploadedPhoto:
+		if p.File != nil {
+			if fRow, ferr := r.assembleInputFile(ctx, sc.AuthKeyID, uid, p.File, "photo", "image/jpeg"); ferr == nil && fRow != nil {
+				_ = r.store.SetChatPhotoID(ctx, in.ChatId, fRow.ID)
+			}
+		}
+	case *tl.InputChatPhoto:
+		if ip, ok := p.Id.(*tl.InputPhoto); ok {
+			_ = r.store.SetChatPhotoID(ctx, in.ChatId, ip.Id)
+		}
+	case *tl.InputChatPhotoEmpty:
+		_ = r.store.SetChatPhotoID(ctx, in.ChatId, 0)
+	}
 	c, _ := r.store.GetChat(ctx, in.ChatId)
 	var chats []tl.ChatClass
 	if c != nil {
@@ -1005,6 +1596,23 @@ func (r *Router) messagesEditChatPhoto(ctx context.Context, sc *session.SessionC
 		Chats:   chats,
 		Date:    int32(time.Now().Unix()),
 	}, nil
+}
+
+func (r *Router) messagesEditChatAdmin(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	in := req.(*tl.MessagesEditChatAdminRequest)
+	targetUID, err := resolveInputUserID(sc, in.UserId)
+	if err != nil {
+		return nil, err
+	}
+	role := "member"
+	if tl.IsTrue(in.IsAdmin) {
+		role = "admin"
+	}
+	_ = r.store.SetChatParticipantRole(ctx, in.ChatId, targetUID, role)
+	return tl.FromBool(true), nil
 }
 
 func (r *Router) messagesMigrateChat(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -1045,6 +1653,94 @@ func (r *Router) messagesEditChatAbout(ctx context.Context, sc *session.SessionC
 		_ = r.store.SetKV(ctx, uid, "chat_about", fmt.Sprintf("%d:%d", pt, pid), in.About)
 	}
 	return tl.FromBool(true), nil
+}
+
+func (r *Router) messagesEditChatDefaultBannedRights(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	in := req.(*tl.MessagesEditChatDefaultBannedRightsRequest)
+	pt, pid, err := resolveInputPeer(sc, in.Peer)
+	if err != nil {
+		return nil, err
+	}
+	b, _ := json.Marshal(in.BannedRights)
+	_ = r.store.UpdateChatSetting(ctx, pt, pid, "banned_rights_json = $3", b)
+	return &tl.Updates{
+		Updates: []tl.UpdateClass{
+			&tl.UpdateChatDefaultBannedRights{
+				Peer:                peerToTL(pt, pid),
+				DefaultBannedRights: in.BannedRights,
+				Version:             1,
+			},
+		},
+		Date: int32(time.Now().Unix()),
+	}, nil
+}
+
+func (r *Router) messagesDeleteChat(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	in := req.(*tl.MessagesDeleteChatRequest)
+	_ = r.store.DeleteChat(ctx, in.ChatId)
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) messagesEditChatCreator(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	in := req.(*tl.MessagesEditChatCreatorRequest)
+	pt, pid, err := resolveInputPeer(sc, in.Peer)
+	if err != nil {
+		return nil, err
+	}
+	targetUID, err := resolveInputUserID(sc, in.UserId)
+	if err != nil {
+		return nil, err
+	}
+	_ = r.store.TransferChatCreator(ctx, pt, pid, targetUID)
+	return &tl.Updates{
+		Updates: []tl.UpdateClass{&tl.UpdateChat{ChatId: pid}},
+		Date:    int32(time.Now().Unix()),
+	}, nil
+}
+
+func (r *Router) messagesEditChatParticipantRank(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.MessagesEditChatParticipantRankRequest)
+	pt, pid, err := resolveInputPeer(sc, in.Peer)
+	if err != nil {
+		return nil, err
+	}
+	_, partUID, perr := resolveInputPeer(sc, in.Participant)
+	if perr != nil {
+		return nil, perr
+	}
+	if pt == store.PeerTypeChannel {
+		role := "member"
+		if p, _ := r.store.GetChannelParticipant(ctx, pid, partUID); p != nil && p.Role != "" {
+			role = p.Role
+		}
+		_ = r.store.SetChannelParticipantRole(ctx, pid, partUID, role, in.Rank)
+	} else {
+		_ = r.store.SetKV(ctx, uid, "chat_rank", fmt.Sprintf("%d:%d:%d", pt, pid, partUID), in.Rank)
+	}
+	return &tl.Updates{
+		Updates: []tl.UpdateClass{
+			&tl.UpdateChatParticipantRank{
+				ChatId:  pid,
+				UserId:  partUID,
+				Rank:    in.Rank,
+				Version: 1,
+			},
+		},
+		Date: int32(time.Now().Unix()),
+	}, nil
 }
 
 func (r *Router) messagesGetFutureChatCreatorAfterLeave(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
