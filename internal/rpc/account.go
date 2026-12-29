@@ -3,14 +3,20 @@ package rpc
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hxc1818/margeleT_Server/internal/store"
+	"github.com/hxc1818/margeleT_Server/pkg/mtproto/crypto"
 	"github.com/hxc1818/margeleT_Server/pkg/mtproto/session"
 	"github.com/hxc1818/margeleT_Server/pkg/tl"
 )
@@ -48,10 +54,198 @@ func (r *Router) registerAccount() {
 	})
 }
 
+type srpChallenge struct {
+	userID    int64
+	b         *big.Int
+	B         []byte
+	salt1     []byte
+	salt2     []byte
+	g         int32
+	p         []byte
+	v         *big.Int
+	expiresAt time.Time
+}
+
+var (
+	srpMu         sync.Mutex
+	srpChallenges = make(map[int64]srpChallenge)
+)
+
+func pad256(b []byte) []byte {
+	const srpNumBytes = 256
+	out := make([]byte, srpNumBytes)
+	if len(b) >= srpNumBytes {
+		copy(out, b[len(b)-srpNumBytes:])
+	} else {
+		copy(out[srpNumBytes-len(b):], b)
+	}
+	return out
+}
+
+func sha256Bytes(parts ...[]byte) []byte {
+	h := sha256.New()
+	for _, p := range parts {
+		h.Write(p)
+	}
+	return h.Sum(nil)
+}
+
+func packPasswordSalts(salt1, salt2 []byte) []byte {
+	out := make([]byte, 2+len(salt1)+len(salt2))
+	binary.BigEndian.PutUint16(out[0:2], uint16(len(salt1)))
+	copy(out[2:], salt1)
+	copy(out[2+len(salt1):], salt2)
+	return out
+}
+
+func unpackPasswordSalts(packed []byte) (salt1, salt2 []byte) {
+	if len(packed) >= 2 {
+		l := int(binary.BigEndian.Uint16(packed[0:2]))
+		if l > 0 && 2+l <= len(packed) {
+			return append([]byte(nil), packed[2:2+l]...), append([]byte(nil), packed[2+l:]...)
+		}
+	}
+	return append([]byte(nil), packed...), make([]byte, 16)
+}
+
+func createSRPChallenge(u *store.UserRow) (int64, []byte, *tl.PasswordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow) {
+	salt1, salt2 := unpackPasswordSalts(u.PasswordSalt)
+	gVal := u.PasswordSRPG
+	if gVal == 0 {
+		gVal = crypto.TelegramDHGenerator
+	}
+	pBytes := append([]byte(nil), u.PasswordSRPP...)
+	if len(pBytes) == 0 {
+		pBytes = append([]byte(nil), crypto.TelegramGoodPrimeBytes...)
+	}
+	vBytes := u.PasswordSRPV
+	if len(vBytes) == 0 {
+		vBytes = u.PasswordHash
+	}
+
+	pInt := new(big.Int).SetBytes(pBytes)
+	gInt := big.NewInt(int64(gVal))
+	vInt := new(big.Int).SetBytes(vBytes)
+	kInt := new(big.Int).SetBytes(sha256Bytes(pad256(pBytes), pad256(gInt.Bytes())))
+
+	var bInt *big.Int
+	var bPub []byte
+	for {
+		bRaw := make([]byte, 256)
+		_, _ = rand.Read(bRaw)
+		bInt = new(big.Int).SetBytes(bRaw)
+		if bInt.Sign() <= 0 {
+			continue
+		}
+		gb := new(big.Int).Exp(gInt, bInt, pInt)
+		kv := new(big.Int).Mul(kInt, vInt)
+		kv.Mod(kv, pInt)
+		B := new(big.Int).Add(kv, gb)
+		B.Mod(B, pInt)
+		if B.Sign() > 0 && B.Cmp(pInt) < 0 {
+			bPub = pad256(B.Bytes())
+			break
+		}
+	}
+
+	var idBuf [8]byte
+	_, _ = rand.Read(idBuf[:])
+	srpID := int64(binary.LittleEndian.Uint64(idBuf[:]) & 0x7fffffffffffffff)
+	if srpID == 0 {
+		srpID = 1
+	}
+
+	now := time.Now()
+	srpMu.Lock()
+	for id, ch := range srpChallenges {
+		if now.After(ch.expiresAt) {
+			delete(srpChallenges, id)
+		}
+	}
+	srpChallenges[srpID] = srpChallenge{
+		userID:    u.ID,
+		b:         bInt,
+		B:         bPub,
+		salt1:     salt1,
+		salt2:     salt2,
+		g:         gVal,
+		p:         pBytes,
+		v:         vInt,
+		expiresAt: now.Add(10 * time.Minute),
+	}
+	srpMu.Unlock()
+
+	algo := &tl.PasswordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow{
+		Salt1: salt1,
+		Salt2: salt2,
+		G:     gVal,
+		P:     pBytes,
+	}
+	return srpID, bPub, algo
+}
+
+func verifySRPChallenge(check tl.InputCheckPasswordSRPClass, userID int64) error {
+	srp, ok := check.(*tl.InputCheckPasswordSRP)
+	if !ok || srp == nil || len(srp.A) == 0 || len(srp.M1) == 0 {
+		return &session.RPCError{Code: 400, Message: "PASSWORD_HASH_INVALID"}
+	}
+	srpMu.Lock()
+	ch, exists := srpChallenges[srp.SrpId]
+	srpMu.Unlock()
+	if !exists || ch.userID != userID || time.Now().After(ch.expiresAt) {
+		return &session.RPCError{Code: 400, Message: "PASSWORD_HASH_INVALID"}
+	}
+
+	pInt := new(big.Int).SetBytes(ch.p)
+	AInt := new(big.Int).SetBytes(srp.A)
+	if AInt.Sign() <= 0 || AInt.Cmp(pInt) >= 0 || !crypto.CheckDHModExp(AInt) {
+		return &session.RPCError{Code: 400, Message: "PASSWORD_HASH_INVALID"}
+	}
+	uInt := new(big.Int).SetBytes(sha256Bytes(pad256(srp.A), pad256(ch.B)))
+	if uInt.Sign() == 0 {
+		return &session.RPCError{Code: 400, Message: "PASSWORD_HASH_INVALID"}
+	}
+
+	vu := new(big.Int).Exp(ch.v, uInt, pInt)
+	base := new(big.Int).Mul(AInt, vu)
+	base.Mod(base, pInt)
+	S := new(big.Int).Exp(base, ch.b, pInt)
+	K := sha256Bytes(pad256(S.Bytes()))
+
+	hp := sha256Bytes(pad256(ch.p))
+	hg := sha256Bytes(pad256(big.NewInt(int64(ch.g)).Bytes()))
+	var hpXorHg [32]byte
+	for i := 0; i < 32; i++ {
+		hpXorHg[i] = hp[i] ^ hg[i]
+	}
+	expectedM1 := sha256Bytes(
+		hpXorHg[:],
+		sha256Bytes(ch.salt1),
+		sha256Bytes(ch.salt2),
+		pad256(srp.A),
+		pad256(ch.B),
+		K,
+	)
+	if subtle.ConstantTimeCompare(srp.M1, expectedM1) != 1 {
+		return &session.RPCError{Code: 400, Message: "PASSWORD_HASH_INVALID"}
+	}
+
+	srpMu.Lock()
+	delete(srpChallenges, srp.SrpId)
+	srpMu.Unlock()
+	return nil
+}
+
 func (r *Router) accountGetPassword(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	uid, err := requireAuth(sc)
-	if err != nil {
-		return nil, err
+	var uid int64
+	if sc != nil {
+		uid = sc.UserID
+		if uid == 0 {
+			uid = getPending2FA(sc.AuthKeyID)
+		}
+	}
+	if uid == 0 {
+		return nil, &session.RPCError{Code: 401, Message: "AUTH_KEY_UNREGISTERED"}
 	}
 	u, err := r.store.GetUserByID(ctx, uid)
 	if err != nil || u == nil {
@@ -61,23 +255,35 @@ func (r *Router) accountGetPassword(ctx context.Context, sc *session.SessionCont
 	_, _ = rand.Read(rnd)
 	salt1 := make([]byte, 32)
 	_, _ = rand.Read(salt1)
+	salt2 := make([]byte, 16)
+	_, _ = rand.Read(salt2)
+	secSalt := make([]byte, 16)
+	_, _ = rand.Read(secSalt)
+
 	newAlgo := &tl.PasswordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow{
 		Salt1: salt1,
-		Salt2: make([]byte, 16),
-		G:     2,
-		P:     make([]byte, 256),
+		Salt2: salt2,
+		G:     crypto.TelegramDHGenerator,
+		P:     append([]byte(nil), crypto.TelegramGoodPrimeBytes...),
 	}
 	var hint *string
 	if u.PasswordHint != "" {
 		hint = &u.PasswordHint
 	}
-	return &tl.AccountPassword{
-		HasPassword:   len(u.PasswordHash) > 0,
+	out := &tl.AccountPassword{
 		Hint:          hint,
 		NewAlgo:       newAlgo,
-		NewSecureAlgo: &tl.SecurePasswordKdfAlgoUnknown{},
+		NewSecureAlgo: &tl.SecurePasswordKdfAlgoPBKDF2HMACSHA512iter100000{Salt: secSalt},
 		SecureRandom:  rnd,
-	}, nil
+	}
+	if len(u.PasswordHash) > 0 {
+		srpID, srpB, curAlgo := createSRPChallenge(u)
+		out.HasPassword = true
+		out.CurrentAlgo = curAlgo
+		out.SrpB = tl.Ptr(srpB)
+		out.SrpId = tl.Ptr(srpID)
+	}
+	return out, nil
 }
 
 func (r *Router) accountUpdatePasswordSettings(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -85,17 +291,41 @@ func (r *Router) accountUpdatePasswordSettings(ctx context.Context, sc *session.
 	if err != nil {
 		return nil, err
 	}
+	u, err := r.store.GetUserByID(ctx, uid)
+	if err != nil || u == nil {
+		return nil, &session.RPCError{Code: 400, Message: "USER_INVALID"}
+	}
 	in := req.(*tl.AccountUpdatePasswordSettingsRequest)
+	if len(u.PasswordHash) > 0 {
+		if perr := verifySRPChallenge(in.Password, uid); perr != nil {
+			return nil, perr
+		}
+	}
 	if ns, ok := in.NewSettings.(*tl.AccountPasswordInputSettings); ok {
 		hint := ""
 		if ns.Hint != nil {
 			hint = *ns.Hint
 		}
-		var hash []byte
-		if ns.NewPasswordHash != nil {
-			hash = *ns.NewPasswordHash
+		if ns.NewPasswordHash != nil && len(*ns.NewPasswordHash) > 0 {
+			hash := append([]byte(nil), (*ns.NewPasswordHash)...)
+			var packedSalt, pBytes []byte
+			gVal := int32(crypto.TelegramDHGenerator)
+			if algo, ok := ns.NewAlgo.(*tl.PasswordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow); ok && algo != nil {
+				packedSalt = packPasswordSalts(algo.Salt1, algo.Salt2)
+				if algo.G != 0 {
+					gVal = algo.G
+				}
+				if len(algo.P) > 0 {
+					pBytes = append([]byte(nil), algo.P...)
+				}
+			}
+			if len(pBytes) == 0 {
+				pBytes = append([]byte(nil), crypto.TelegramGoodPrimeBytes...)
+			}
+			_ = r.store.UpdatePasswordSettings(ctx, uid, packedSalt, hash, gVal, pBytes, hash, hint)
+		} else if ns.NewPasswordHash != nil && len(*ns.NewPasswordHash) == 0 {
+			_ = r.store.UpdatePasswordSettings(ctx, uid, nil, nil, 0, nil, nil, "")
 		}
-		_ = r.store.UpdatePasswordSettings(ctx, uid, nil, hash, 0, nil, nil, hint)
 		ps := map[string]string{}
 		if ns.Email != nil && *ns.Email != "" {
 			ps["email"] = *ns.Email

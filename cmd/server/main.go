@@ -76,6 +76,14 @@ func main() {
 		defer ref.Close()
 		router.SetReflector(ref)
 	}
+	stunSrv, stErr := calls.StartSTUNTURN(":3478", cfg.AdvertiseHost)
+	if stErr != nil {
+		stunSrv, stErr = calls.StartSTUNTURN(":0", cfg.AdvertiseHost)
+	}
+	if stErr == nil && stunSrv != nil {
+		defer stunSrv.Close()
+		router.SetSTUNTURN(stunSrv)
+	}
 	go router.StartScheduler(ctx)
 	cov := router.Coverage()
 
@@ -138,6 +146,9 @@ func main() {
 	fmt.Printf("Bot API HTTP : http://%s/bot<token>/<method>\n", cfg.BootstrapAddr)
 	if ref != nil {
 		fmt.Printf("UDP Reflector: %s:%d\n", cfg.AdvertiseHost, ref.Port())
+	}
+	if stunSrv != nil {
+		fmt.Printf("STUN/TURN    : %s:%d\n", cfg.AdvertiseHost, stunSrv.Port())
 	}
 	fmt.Printf("RSA Keyprint : %d (0x%016x)\n", rsaKey.Fingerprint, uint64(rsaKey.Fingerprint))
 	fmt.Printf("RPC Coverage : %d / %d methods implemented\n\n", cov.Implemented, cov.Total)

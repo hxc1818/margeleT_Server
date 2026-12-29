@@ -69,6 +69,110 @@ func defaultCallProtocol() *tl.PhoneCallProtocol {
 	}
 }
 
+type storedCallProtocol struct {
+	UdpP2p          bool     `json:"udp_p2p"`
+	UdpReflector    bool     `json:"udp_reflector"`
+	MinLayer        int32    `json:"min_layer"`
+	MaxLayer        int32    `json:"max_layer"`
+	LibraryVersions []string `json:"library_versions"`
+}
+
+func marshalCallProtocol(p tl.PhoneCallProtocolClass) []byte {
+	pr, ok := p.(*tl.PhoneCallProtocol)
+	if !ok || pr == nil {
+		pr = defaultCallProtocol()
+	}
+	b, _ := json.Marshal(storedCallProtocol{
+		UdpP2p:          pr.UdpP2p,
+		UdpReflector:    pr.UdpReflector,
+		MinLayer:        pr.MinLayer,
+		MaxLayer:        pr.MaxLayer,
+		LibraryVersions: pr.LibraryVersions,
+	})
+	return b
+}
+
+func unmarshalCallProtocol(raw []byte) *tl.PhoneCallProtocol {
+	if len(raw) == 0 {
+		return nil
+	}
+	var sp storedCallProtocol
+	if err := json.Unmarshal(raw, &sp); err != nil || sp.MaxLayer == 0 {
+		return nil
+	}
+	return &tl.PhoneCallProtocol{
+		UdpP2p:          sp.UdpP2p,
+		UdpReflector:    sp.UdpReflector,
+		MinLayer:        sp.MinLayer,
+		MaxLayer:        sp.MaxLayer,
+		LibraryVersions: sp.LibraryVersions,
+	}
+}
+
+func negotiateCallProtocol(admin, part *tl.PhoneCallProtocol) *tl.PhoneCallProtocol {
+	if admin == nil && part == nil {
+		return defaultCallProtocol()
+	}
+	if admin == nil {
+		return part
+	}
+	if part == nil {
+		return admin
+	}
+	minL := admin.MinLayer
+	if part.MinLayer > minL {
+		minL = part.MinLayer
+	}
+	if minL == 0 {
+		minL = 65
+	}
+	maxL := admin.MaxLayer
+	if part.MaxLayer > 0 && (maxL == 0 || part.MaxLayer < maxL) {
+		maxL = part.MaxLayer
+	}
+	if maxL < minL {
+		maxL = minL
+	}
+	partSet := make(map[string]bool, len(part.LibraryVersions))
+	for _, v := range part.LibraryVersions {
+		partSet[v] = true
+	}
+	var vers []string
+	for _, v := range admin.LibraryVersions {
+		if partSet[v] {
+			vers = append(vers, v)
+		}
+	}
+	if len(vers) == 0 {
+		if len(part.LibraryVersions) > 0 {
+			vers = append(vers, part.LibraryVersions...)
+		} else if len(admin.LibraryVersions) > 0 {
+			vers = append(vers, admin.LibraryVersions...)
+		} else {
+			vers = defaultCallProtocol().LibraryVersions
+		}
+	}
+	return &tl.PhoneCallProtocol{
+		UdpP2p:          admin.UdpP2p && part.UdpP2p,
+		UdpReflector:    admin.UdpReflector && part.UdpReflector,
+		MinLayer:        minL,
+		MaxLayer:        maxL,
+		LibraryVersions: vers,
+	}
+}
+
+func (r *Router) stunTurnHostPort() (string, int32) {
+	host := "127.0.0.1"
+	if r.cfg != nil && r.cfg.AdvertiseHost != "" {
+		host = r.cfg.AdvertiseHost
+	}
+	port := int32(3478)
+	if r.stunTurn != nil {
+		port = int32(r.stunTurn.Port())
+	}
+	return host, port
+}
+
 func resolveInputGroupCallID(c tl.InputGroupCallClass) int64 {
 	if igc, ok := c.(*tl.InputGroupCall); ok {
 		return igc.Id
@@ -139,15 +243,15 @@ func (r *Router) phoneRequestCall(ctx context.Context, sc *session.SessionContex
 		copy(tagA[:], []byte("MARGELET_TAG_AA1"))
 		copy(tagB[:], []byte("MARGELET_TAG_BB2"))
 	}
-	row, err := r.store.CreatePhoneCall(ctx, uid, targetID, in.Video, in.GAHash, tagA[:], tagB[:])
-	if err != nil {
-		return nil, &session.RPCError{Code: 500, Message: "PHONE_CALL_CREATE_FAILED"}
-	}
-	now := int32(row.Date.Unix())
 	proto := in.Protocol
 	if proto == nil {
 		proto = defaultCallProtocol()
 	}
+	row, err := r.store.CreatePhoneCallWithProtocol(ctx, uid, targetID, in.Video, in.GAHash, tagA[:], tagB[:], marshalCallProtocol(proto))
+	if err != nil {
+		return nil, &session.RPCError{Code: 500, Message: "PHONE_CALL_CREATE_FAILED"}
+	}
+	now := int32(row.Date.Unix())
 	adminU, _ := r.store.GetUserByID(ctx, uid)
 	partU, _ := r.store.GetUserByID(ctx, targetID)
 	if r.bus != nil {
@@ -194,17 +298,18 @@ func (r *Router) phoneAcceptCall(ctx context.Context, sc *session.SessionContext
 	if !ok {
 		return nil, &session.RPCError{Code: 400, Message: "CALL_ID_INVALID"}
 	}
-	row, err := r.store.UpdatePhoneCallState(ctx, ipc.Id, "accepted", in.GB, 0)
-	if err != nil || row == nil {
-		return nil, &session.RPCError{Code: 400, Message: "CALL_ALREADY_DECLINED"}
-	}
-	now := int32(row.Date.Unix())
 	proto := in.Protocol
 	if proto == nil {
 		proto = defaultCallProtocol()
 	}
+	row, err := r.store.AcceptPhoneCall(ctx, ipc.Id, in.GB, marshalCallProtocol(proto))
+	if err != nil || row == nil {
+		return nil, &session.RPCError{Code: 400, Message: "CALL_ALREADY_DECLINED"}
+	}
+	now := int32(row.Date.Unix())
 	adminU, _ := r.store.GetUserByID(ctx, row.AdminID)
 	partU, _ := r.store.GetUserByID(ctx, row.ParticipantID)
+	negProto := negotiateCallProtocol(unmarshalCallProtocol(row.AdminProtocolJSON), unmarshalCallProtocol(row.ParticipantProtocolJSON))
 	if r.bus != nil {
 		r.bus.PublishToUser(row.AdminID, 0, &tl.Updates{
 			Updates: []tl.UpdateClass{
@@ -217,7 +322,7 @@ func (r *Router) phoneAcceptCall(ctx context.Context, sc *session.SessionContext
 						AdminId:       row.AdminID,
 						ParticipantId: row.ParticipantID,
 						GB:            in.GB,
-						Protocol:      proto,
+						Protocol:      negProto,
 					},
 				},
 			},
@@ -233,7 +338,7 @@ func (r *Router) phoneAcceptCall(ctx context.Context, sc *session.SessionContext
 			Date:          now,
 			AdminId:       row.AdminID,
 			ParticipantId: row.ParticipantID,
-			Protocol:      proto,
+			Protocol:      negProto,
 			ReceiveDate:   tl.Ptr(int32(time.Now().Unix())),
 		},
 		Users: []tl.UserClass{r.userToTL(ctx, adminU, uid), r.userToTL(ctx, partU, uid)},
@@ -250,7 +355,11 @@ func (r *Router) phoneConfirmCall(ctx context.Context, sc *session.SessionContex
 	if !ok {
 		return nil, &session.RPCError{Code: 400, Message: "CALL_ID_INVALID"}
 	}
-	row, err := r.store.UpdatePhoneCallState(ctx, ipc.Id, "active", in.GA, in.KeyFingerprint)
+	var adminProtoJSON []byte
+	if in.Protocol != nil {
+		adminProtoJSON = marshalCallProtocol(in.Protocol)
+	}
+	row, err := r.store.ConfirmPhoneCall(ctx, ipc.Id, in.GA, in.KeyFingerprint, adminProtoJSON)
 	if err != nil || row == nil {
 		return nil, &session.RPCError{Code: 400, Message: "CALL_ID_INVALID"}
 	}
@@ -262,11 +371,16 @@ func (r *Router) phoneConfirmCall(ctx context.Context, sc *session.SessionContex
 	}
 	now := int32(time.Now().Unix())
 	host, port := r.reflectorHostPort()
-	proto := in.Protocol
-	if proto == nil {
-		proto = defaultCallProtocol()
+	stunHost, stunPort := r.stunTurnHostPort()
+	var turnUser, turnPass string
+	if r.stunTurn != nil {
+		turnUser, turnPass = r.stunTurn.RegisterCallCredentials(row.ID)
+	} else {
+		turnUser = fmt.Sprintf("u%d", row.ID)
+		turnPass = randomHex(8)
 	}
-	mkCall := func(tag []byte) *tl.PhoneCall {
+	negProto := negotiateCallProtocol(unmarshalCallProtocol(row.AdminProtocolJSON), unmarshalCallProtocol(row.ParticipantProtocolJSON))
+	mkCall := func(tag []byte, peerKey []byte) *tl.PhoneCall {
 		return &tl.PhoneCall{
 			P2pAllowed:          true,
 			Video:               row.Video,
@@ -276,32 +390,45 @@ func (r *Router) phoneConfirmCall(ctx context.Context, sc *session.SessionContex
 			Date:                int32(row.Date.Unix()),
 			AdminId:             row.AdminID,
 			ParticipantId:       row.ParticipantID,
-			GAOrB:               row.GAOrB,
+			GAOrB:               peerKey,
 			KeyFingerprint:      row.KeyFingerprint,
-			Protocol:            proto,
+			Protocol:            negProto,
 			Connections: []tl.PhoneConnectionClass{
 				&tl.PhoneConnection{
 					Id:      row.ID,
 					Ip:      host,
-					Ipv6:    "::1",
 					Port:    port,
 					PeerTag: tag,
+				},
+				&tl.PhoneConnectionWebrtc{
+					Turn:     true,
+					Stun:     true,
+					Id:       row.ID*10 + 1,
+					Ip:       stunHost,
+					Port:     stunPort,
+					Username: turnUser,
+					Password: turnPass,
 				},
 			},
 			StartDate: now,
 		}
 	}
+	adminKey := row.GB
+	if len(adminKey) == 0 {
+		adminKey = row.GAOrB
+	}
+	partKey := row.GAOrB
 	adminU, _ := r.store.GetUserByID(ctx, row.AdminID)
 	partU, _ := r.store.GetUserByID(ctx, row.ParticipantID)
 	if r.bus != nil {
 		r.bus.PublishToUser(row.ParticipantID, 0, &tl.Updates{
-			Updates: []tl.UpdateClass{&tl.UpdatePhoneCall{PhoneCall: mkCall(row.PeerTagParticipant)}},
+			Updates: []tl.UpdateClass{&tl.UpdatePhoneCall{PhoneCall: mkCall(row.PeerTagParticipant, partKey)}},
 			Users:   []tl.UserClass{r.userToTL(ctx, adminU, row.ParticipantID), r.userToTL(ctx, partU, row.ParticipantID)},
 			Date:    now,
 		})
 	}
 	return &tl.PhonePhoneCall{
-		PhoneCall: mkCall(row.PeerTagAdmin),
+		PhoneCall: mkCall(row.PeerTagAdmin, adminKey),
 		Users:     []tl.UserClass{r.userToTL(ctx, adminU, uid), r.userToTL(ctx, partU, uid)},
 	}, nil
 }
@@ -312,7 +439,30 @@ func (r *Router) phoneReceivedCall(ctx context.Context, sc *session.SessionConte
 	}
 	in := req.(*tl.PhoneReceivedCallRequest)
 	if ipc, ok := in.Peer.(*tl.InputPhoneCall); ok {
-		_, _ = r.store.UpdatePhoneCallState(ctx, ipc.Id, "ringing", nil, 0)
+		if row, err := r.store.UpdatePhoneCallState(ctx, ipc.Id, "ringing", nil, 0); err == nil && row != nil && r.bus != nil {
+			now := int32(time.Now().Unix())
+			proto := unmarshalCallProtocol(row.AdminProtocolJSON)
+			if proto == nil {
+				proto = defaultCallProtocol()
+			}
+			r.bus.PublishToUser(row.AdminID, 0, &tl.Updates{
+				Updates: []tl.UpdateClass{
+					&tl.UpdatePhoneCall{
+						PhoneCall: &tl.PhoneCallWaiting{
+							Video:         row.Video,
+							Id:            row.ID,
+							AccessHash:    row.AccessHash,
+							Date:          int32(row.Date.Unix()),
+							AdminId:       row.AdminID,
+							ParticipantId: row.ParticipantID,
+							Protocol:      proto,
+							ReceiveDate:   tl.Ptr(now),
+						},
+					},
+				},
+				Date: now,
+			})
+		}
 	}
 	return tl.FromBool(true), nil
 }
@@ -337,14 +487,31 @@ func (r *Router) phoneDiscardCall(ctx context.Context, sc *session.SessionContex
 		},
 	}
 	now := int32(time.Now().Unix())
-	if row != nil && r.bus != nil {
-		other := row.AdminID
-		if other == uid {
-			other = row.ParticipantID
+	upds := []tl.UpdateClass{upd}
+	var users []tl.UserClass
+	if row != nil {
+		if r.bus != nil {
+			other := row.AdminID
+			if other == uid {
+				other = row.ParticipantID
+			}
+			r.bus.PublishToUser(other, 0, &tl.Updates{Updates: []tl.UpdateClass{upd}, Date: now})
 		}
-		r.bus.PublishToUser(other, 0, &tl.Updates{Updates: []tl.UpdateClass{upd}, Date: now})
+		var durPtr *int32
+		if in.Duration > 0 {
+			durPtr = tl.Ptr(in.Duration)
+		}
+		act := &tl.MessageActionPhoneCall{
+			Video:    row.Video || in.Video,
+			CallId:   row.ID,
+			Reason:   in.Reason,
+			Duration: durPtr,
+		}
+		svcUpds, svcUsers := r.deliverServiceAction(ctx, sc, row.AdminID, row.ParticipantID, time.Now().UnixNano(), act)
+		upds = append(upds, svcUpds...)
+		users = append(users, svcUsers...)
 	}
-	return &tl.Updates{Updates: []tl.UpdateClass{upd}, Date: now}, nil
+	return &tl.Updates{Updates: upds, Users: users, Date: now}, nil
 }
 
 func (r *Router) phoneSendSignalingData(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -476,26 +643,59 @@ func (r *Router) phoneJoinGroupCall(ctx context.Context, sc *session.SessionCont
 	}
 	row, _ = r.store.GetGroupCall(ctx, callID)
 	now := int32(time.Now().Unix())
+	selfPart := &tl.GroupCallParticipant{
+		Muted:  in.Muted,
+		Self:   true,
+		Peer:   peerToTL(pt, pid),
+		Date:   now,
+		Source: src,
+	}
+	otherPart := &tl.GroupCallParticipant{
+		Muted:      in.Muted,
+		JustJoined: true,
+		Peer:       peerToTL(pt, pid),
+		Date:       now,
+		Source:     src,
+	}
+	r.broadcastGroupCallParticipants(ctx, row.ID, row.AccessHash, row.Version, uid, []tl.GroupCallParticipantClass{otherPart})
 	return &tl.Updates{
 		Updates: []tl.UpdateClass{
 			&tl.UpdateGroupCallConnection{Params: &tl.DataJSON{Data: ansJSON}},
 			&tl.UpdateGroupCall{Call: groupCallRowToTL(row)},
 			&tl.UpdateGroupCallParticipants{
-				Call: &tl.InputGroupCall{Id: row.ID, AccessHash: row.AccessHash},
-				Participants: []tl.GroupCallParticipantClass{
-					&tl.GroupCallParticipant{
-						Muted:  in.Muted,
-						Self:   true,
-						Peer:   peerToTL(pt, pid),
-						Date:   now,
-						Source: src,
-					},
-				},
-				Version: row.Version,
+				Call:         &tl.InputGroupCall{Id: row.ID, AccessHash: row.AccessHash},
+				Participants: []tl.GroupCallParticipantClass{selfPart},
+				Version:      row.Version,
 			},
 		},
 		Date: now,
 	}, nil
+}
+
+func (r *Router) broadcastGroupCallParticipants(ctx context.Context, callID, accessHash int64, version int32, excludeUID int64, participants []tl.GroupCallParticipantClass) {
+	if r.bus == nil || len(participants) == 0 {
+		return
+	}
+	rows, err := r.store.ListGroupCallParticipants(ctx, callID)
+	if err != nil {
+		return
+	}
+	now := int32(time.Now().Unix())
+	upd := &tl.Updates{
+		Updates: []tl.UpdateClass{
+			&tl.UpdateGroupCallParticipants{
+				Call:         &tl.InputGroupCall{Id: callID, AccessHash: accessHash},
+				Participants: participants,
+				Version:      version,
+			},
+		},
+		Date: now,
+	}
+	for _, p := range rows {
+		if p.PeerType == store.PeerTypeUser && p.PeerID != 0 && p.PeerID != excludeUID {
+			r.bus.PublishToUser(p.PeerID, 0, upd)
+		}
+	}
 }
 
 func (r *Router) phoneLeaveGroupCall(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -510,6 +710,15 @@ func (r *Router) phoneLeaveGroupCall(ctx context.Context, sc *session.SessionCon
 		if rm, ok := r.sfu.GetRoom(callID); ok {
 			rm.RemoveParticipant(uid)
 		}
+	}
+	if row, _ := r.store.GetGroupCall(ctx, callID); row != nil {
+		leftPart := &tl.GroupCallParticipant{
+			Left:   true,
+			Peer:   &tl.PeerUser{UserId: uid},
+			Date:   int32(time.Now().Unix()),
+			Source: in.Source,
+		}
+		r.broadcastGroupCallParticipants(ctx, row.ID, row.AccessHash, row.Version, uid, []tl.GroupCallParticipantClass{leftPart})
 	}
 	return &tl.Updates{Date: int32(time.Now().Unix())}, nil
 }
@@ -774,11 +983,29 @@ func (r *Router) phoneEditGroupCallParticipant(ctx context.Context, sc *session.
 		ver = row.Version
 		ah = row.AccessHash
 	}
+	var updatedParts []tl.GroupCallParticipantClass
+	if parts, perr := r.store.ListGroupCallParticipants(ctx, callID); perr == nil {
+		for _, p := range parts {
+			if p.PeerType == pt && p.PeerID == pid {
+				updatedParts = append(updatedParts, &tl.GroupCallParticipant{
+					Muted:  p.Muted,
+					Self:   p.PeerID == uid,
+					Peer:   peerToTL(p.PeerType, p.PeerID),
+					Date:   int32(p.JoinedAt.Unix()),
+					Source: p.Source,
+					Volume: tl.Ptr(p.Volume),
+				})
+				break
+			}
+		}
+	}
+	r.broadcastGroupCallParticipants(ctx, callID, ah, ver, uid, updatedParts)
 	return &tl.Updates{
 		Updates: []tl.UpdateClass{
 			&tl.UpdateGroupCallParticipants{
-				Call:    &tl.InputGroupCall{Id: callID, AccessHash: ah},
-				Version: ver,
+				Call:         &tl.InputGroupCall{Id: callID, AccessHash: ah},
+				Participants: updatedParts,
+				Version:      ver,
 			},
 		},
 		Date: int32(time.Now().Unix()),

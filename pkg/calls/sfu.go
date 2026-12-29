@@ -13,21 +13,23 @@ import (
 
 // SFU manages Pion WebRTC rooms for Telegram group calls, livestreams, and RTMP endpoints.
 type SFU struct {
-	mu    sync.RWMutex
-	rooms map[int64]*Room
+	mu            sync.RWMutex
+	rooms         map[int64]*Room
+	advertiseHost string
 }
 
 // Room holds WebRTC PeerConnections and local forwarding tracks for one group call.
 type Room struct {
-	CallID       int64
-	AccessHash   int64
-	Title        string
-	RTMPStream   bool
-	StreamKey    string
-	RecordActive bool
+	CallID        int64
+	AccessHash    int64
+	Title         string
+	RTMPStream    bool
+	StreamKey     string
+	RecordActive  bool
+	advertiseHost string
 
-	mu    sync.RWMutex
-	peers map[int64]*sfuPeer
+	mu     sync.RWMutex
+	peers  map[int64]*sfuPeer
 	tracks map[string]*webrtc.TrackLocalStaticRTP
 }
 
@@ -39,7 +41,17 @@ type sfuPeer struct {
 
 // NewSFU creates a WebRTC SFU instance.
 func NewSFU() *SFU {
-	return &SFU{rooms: make(map[int64]*Room)}
+	return &SFU{rooms: make(map[int64]*Room), advertiseHost: "127.0.0.1"}
+}
+
+// SetAdvertiseHost configures the ICE candidate host returned in group call join responses.
+func (s *SFU) SetAdvertiseHost(host string) {
+	if host == "" {
+		return
+	}
+	s.mu.Lock()
+	s.advertiseHost = host
+	s.mu.Unlock()
 }
 
 // GetOrCreateRoom returns an existing room or initializes a new WebRTC group call room.
@@ -51,14 +63,19 @@ func (s *SFU) GetOrCreateRoom(callID, accessHash int64, title string, rtmp bool)
 	}
 	b := make([]byte, 12)
 	_, _ = rand.Read(b)
+	adv := s.advertiseHost
+	if adv == "" {
+		adv = "127.0.0.1"
+	}
 	rm := &Room{
-		CallID:     callID,
-		AccessHash: accessHash,
-		Title:      title,
-		RTMPStream: rtmp,
-		StreamKey:  hex.EncodeToString(b),
-		peers:      make(map[int64]*sfuPeer),
-		tracks:     make(map[string]*webrtc.TrackLocalStaticRTP),
+		CallID:        callID,
+		AccessHash:    accessHash,
+		Title:         title,
+		RTMPStream:    rtmp,
+		StreamKey:     hex.EncodeToString(b),
+		advertiseHost: adv,
+		peers:         make(map[int64]*sfuPeer),
+		tracks:        make(map[string]*webrtc.TrackLocalStaticRTP),
 	}
 	s.rooms[callID] = rm
 	return rm
@@ -217,7 +234,7 @@ func (rm *Room) NegotiateParticipant(userID int64, source int32, rawParams strin
 				{"hash": "sha-256", "setup": "passive", "fingerprint": "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"},
 			},
 			"candidates": []map[string]any{
-				{"foundation": "1", "component": "1", "protocol": "udp", "priority": "2130706431", "ip": "127.0.0.1", "port": "32001", "type": "host"},
+				{"foundation": "1", "component": "1", "protocol": "udp", "priority": "2130706431", "ip": rm.advertiseHost, "port": "32001", "type": "host"},
 			},
 		},
 		"audio": map[string]any{

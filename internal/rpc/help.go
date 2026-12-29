@@ -90,7 +90,10 @@ func (r *Router) helpGetNearestDc(_ context.Context, _ *session.SessionContext, 
 	}, nil
 }
 
-const appConfigHash int32 = 2
+const (
+	appConfigHash int32   = 3
+	GramUSDRate   float64 = 1.40
+)
 
 func (r *Router) helpGetAppConfig(_ context.Context, _ *session.SessionContext, req tl.Function) (tl.Object, error) {
 	if in, ok := req.(*tl.HelpGetAppConfigRequest); ok && in.Hash == appConfigHash {
@@ -104,6 +107,8 @@ func (r *Router) helpGetAppConfig(_ context.Context, _ *session.SessionContext, 
 				&tl.JsonObjectValue{Key: "upload_max_fileparts_premium", Value: &tl.JsonNumber{Value: 8000}},
 				&tl.JsonObjectValue{Key: "qr_login_camera", Value: &tl.JsonBool{Value: tl.FromBool(true)}},
 				&tl.JsonObjectValue{Key: "premium_purchase_blocked", Value: &tl.JsonBool{Value: tl.FromBool(false)}},
+				&tl.JsonObjectValue{Key: "premium_bot_username", Value: &tl.JsonString{Value: "PremiumBot"}},
+				&tl.JsonObjectValue{Key: "premium_invoice_slug", Value: &tl.JsonString{Value: "premium_12m"}},
 				&tl.JsonObjectValue{Key: "stargifts_blocked", Value: &tl.JsonBool{Value: tl.FromBool(false)}},
 				&tl.JsonObjectValue{Key: "stars_purchase_blocked", Value: &tl.JsonBool{Value: tl.FromBool(false)}},
 				&tl.JsonObjectValue{Key: "stars_gifts_enabled", Value: &tl.JsonBool{Value: tl.FromBool(true)}},
@@ -118,7 +123,7 @@ func (r *Router) helpGetAppConfig(_ context.Context, _ *session.SessionContext, 
 				&tl.JsonObjectValue{Key: "stargifts_message_length_max", Value: &tl.JsonNumber{Value: 255}},
 				&tl.JsonObjectValue{Key: "stars_usd_sell_rate_x1000", Value: &tl.JsonNumber{Value: 1410}},
 				&tl.JsonObjectValue{Key: "stars_usd_withdraw_rate_x1000", Value: &tl.JsonNumber{Value: 1300}},
-				&tl.JsonObjectValue{Key: "ton_usd_rate", Value: &tl.JsonNumber{Value: 3.0}},
+				&tl.JsonObjectValue{Key: "ton_usd_rate", Value: &tl.JsonNumber{Value: GramUSDRate}},
 				&tl.JsonObjectValue{Key: "wallet_available", Value: &tl.JsonBool{Value: tl.FromBool(true)}},
 				&tl.JsonObjectValue{Key: "wallet_transfer_min_nanos", Value: &tl.JsonNumber{Value: 1000000}},
 			},
@@ -248,6 +253,45 @@ func (r *Router) helpGetUserInfo(_ context.Context, _ *session.SessionContext, _
 	return &tl.HelpUserInfoEmpty{}, nil
 }
 
-func (r *Router) helpGetPremiumPromo(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	return &tl.HelpPremiumPromo{StatusText: "margeleT Self-Hosted Premium"}, nil
+func (r *Router) helpGetPremiumPromo(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	isPremium := false
+	viewerID := int64(0)
+	if sc != nil && sc.UserID != 0 {
+		viewerID = sc.UserID
+		if u, err := r.store.GetUserByID(ctx, viewerID); err == nil && u != nil {
+			isPremium = u.IsPremium
+		}
+	}
+	var users []tl.UserClass
+	if bot, err := r.store.GetUserByUsername(ctx, "PremiumBot"); err == nil && bot != nil {
+		users = append(users, r.userToTL(ctx, bot, viewerID))
+	}
+	return &tl.HelpPremiumPromo{
+		StatusText: "Subscribe to Telegram Premium with your GRAM wallet balance.",
+		PeriodOptions: []tl.PremiumSubscriptionOptionClass{
+			&tl.PremiumSubscriptionOption{
+				Current:      isPremium,
+				Months:       12,
+				Currency:     "USD",
+				Amount:       3599,
+				BotUrl:       "https://t.me/$premium_12m",
+				StoreProduct: tl.Ptr("org.telegram.telegramPremium.annual"),
+			},
+			&tl.PremiumSubscriptionOption{
+				Months:       6,
+				Currency:     "USD",
+				Amount:       2199,
+				BotUrl:       "https://t.me/$premium_6m",
+				StoreProduct: tl.Ptr("org.telegram.telegramPremium.semiannual"),
+			},
+			&tl.PremiumSubscriptionOption{
+				Months:       1,
+				Currency:     "USD",
+				Amount:       499,
+				BotUrl:       "https://t.me/$premium_1m",
+				StoreProduct: tl.Ptr("org.telegram.telegramPremium.monthly"),
+			},
+		},
+		Users: users,
+	}, nil
 }

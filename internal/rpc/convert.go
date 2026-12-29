@@ -206,11 +206,17 @@ type storedMediaMeta struct {
 	Height       int32              `json:"height"`
 	DCID         int32              `json:"dc_id"`
 	Date         int32              `json:"date"`
-	PollID       int64              `json:"poll_id,omitempty"`
-	PollQuestion string             `json:"poll_question,omitempty"`
-	PollAnswers  []storedPollOption `json:"poll_answers,omitempty"`
-	PollMulti    bool               `json:"poll_multi,omitempty"`
-	PollQuiz     bool               `json:"poll_quiz,omitempty"`
+	PollID            int64              `json:"poll_id,omitempty"`
+	PollQuestion      string             `json:"poll_question,omitempty"`
+	PollAnswers       []storedPollOption `json:"poll_answers,omitempty"`
+	PollMulti         bool               `json:"poll_multi,omitempty"`
+	PollQuiz          bool               `json:"poll_quiz,omitempty"`
+	InvoiceTitle      string             `json:"invoice_title,omitempty"`
+	InvoiceDesc       string             `json:"invoice_desc,omitempty"`
+	InvoiceCurrency   string             `json:"invoice_currency,omitempty"`
+	InvoiceAmount     int64              `json:"invoice_amount,omitempty"`
+	InvoiceStartParam string             `json:"invoice_start_param,omitempty"`
+	InvoiceMonths     int32              `json:"invoice_months,omitempty"`
 }
 
 func fileRowToPhoto(f *store.FileRow) *tl.Photo {
@@ -344,6 +350,17 @@ func (r *Router) messageRowToTL(m store.MessageRow) tl.MessageClass {
 					Answers:        ans,
 				},
 				Results: &tl.PollResults{TotalVoters: tl.Ptr(int32(0))},
+			}
+		}
+	} else if m.MediaType == "invoice" {
+		var meta storedMediaMeta
+		if err := json.Unmarshal(m.MediaJSON, &meta); err == nil && meta.InvoiceTitle != "" {
+			media = &tl.MessageMediaInvoice{
+				Title:       meta.InvoiceTitle,
+				Description: meta.InvoiceDesc,
+				Currency:    meta.InvoiceCurrency,
+				TotalAmount: meta.InvoiceAmount,
+				StartParam:  meta.InvoiceStartParam,
 			}
 		}
 	}

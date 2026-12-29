@@ -45,26 +45,36 @@ func randHexStr(nBytes int) string {
 // --- 1:1 Phone Calls & Group Calls ---
 
 type PhoneCallRow struct {
-	ID                 int64
-	AccessHash         int64
-	AdminID            int64
-	ParticipantID      int64
-	Video              bool
-	State              string
-	GAHash             []byte
-	GAOrB              []byte
-	KeyFingerprint     int64
-	PeerTagAdmin       []byte
-	PeerTagParticipant []byte
-	Date               time.Time
+	ID                      int64
+	AccessHash              int64
+	AdminID                 int64
+	ParticipantID           int64
+	Video                   bool
+	State                   string
+	GAHash                  []byte
+	GAOrB                   []byte
+	GB                      []byte
+	KeyFingerprint          int64
+	PeerTagAdmin            []byte
+	PeerTagParticipant      []byte
+	AdminProtocolJSON       []byte
+	ParticipantProtocolJSON []byte
+	Date                    time.Time
 }
 
 func (s *Store) CreatePhoneCall(ctx context.Context, adminID, participantID int64, video bool, gaHash, tagAdmin, tagPart []byte) (*PhoneCallRow, error) {
+	return s.CreatePhoneCallWithProtocol(ctx, adminID, participantID, video, gaHash, tagAdmin, tagPart, nil)
+}
+
+func (s *Store) CreatePhoneCallWithProtocol(ctx context.Context, adminID, participantID int64, video bool, gaHash, tagAdmin, tagPart, adminProtoJSON []byte) (*PhoneCallRow, error) {
 	id, err := s.NextID(ctx, "call_id")
 	if err != nil {
 		id = randPosInt64()
 	}
 	ah := randPosInt64()
+	if len(adminProtoJSON) == 0 {
+		adminProtoJSON = []byte("{}")
+	}
 	row := &PhoneCallRow{
 		ID:                 id,
 		AccessHash:         ah,
@@ -75,25 +85,69 @@ func (s *Store) CreatePhoneCall(ctx context.Context, adminID, participantID int6
 		GAHash:             gaHash,
 		PeerTagAdmin:       tagAdmin,
 		PeerTagParticipant: tagPart,
+		AdminProtocolJSON:  adminProtoJSON,
 		Date:               time.Now(),
 	}
 	_, err = s.pool.Exec(ctx, `
-		INSERT INTO phone_calls (id, access_hash, admin_id, participant_id, video, state, g_a_hash, peer_tag_admin, peer_tag_participant)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-	`, row.ID, row.AccessHash, row.AdminID, row.ParticipantID, row.Video, row.State, row.GAHash, row.PeerTagAdmin, row.PeerTagParticipant)
+		INSERT INTO phone_calls (id, access_hash, admin_id, participant_id, video, state, g_a_hash, peer_tag_admin, peer_tag_participant, admin_protocol_json)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)
+	`, row.ID, row.AccessHash, row.AdminID, row.ParticipantID, row.Video, row.State, row.GAHash, row.PeerTagAdmin, row.PeerTagParticipant, string(adminProtoJSON))
 	return row, err
 }
 
 func (s *Store) GetPhoneCall(ctx context.Context, id int64) (*PhoneCallRow, error) {
 	var r PhoneCallRow
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, access_hash, admin_id, participant_id, video, state, g_a_hash, g_a_or_b, key_fingerprint, peer_tag_admin, peer_tag_participant, date
+		SELECT id, access_hash, admin_id, participant_id, video, state, g_a_hash,
+		       COALESCE(g_a_or_b, ''::bytea), COALESCE(g_b, ''::bytea),
+		       key_fingerprint, peer_tag_admin, peer_tag_participant,
+		       COALESCE(admin_protocol_json, '{}'::jsonb), COALESCE(participant_protocol_json, '{}'::jsonb), date
 		FROM phone_calls WHERE id = $1
-	`, id).Scan(&r.ID, &r.AccessHash, &r.AdminID, &r.ParticipantID, &r.Video, &r.State, &r.GAHash, &r.GAOrB, &r.KeyFingerprint, &r.PeerTagAdmin, &r.PeerTagParticipant, &r.Date)
+	`, id).Scan(
+		&r.ID, &r.AccessHash, &r.AdminID, &r.ParticipantID, &r.Video, &r.State,
+		&r.GAHash, &r.GAOrB, &r.GB, &r.KeyFingerprint, &r.PeerTagAdmin, &r.PeerTagParticipant,
+		&r.AdminProtocolJSON, &r.ParticipantProtocolJSON, &r.Date,
+	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	return &r, err
+}
+
+func (s *Store) AcceptPhoneCall(ctx context.Context, id int64, gb, participantProtoJSON []byte) (*PhoneCallRow, error) {
+	if len(participantProtoJSON) == 0 {
+		participantProtoJSON = []byte("{}")
+	}
+	_, err := s.pool.Exec(ctx, `
+		UPDATE phone_calls
+		SET state = 'accepted',
+		    g_b = CASE WHEN $2::bytea IS NOT NULL AND length($2::bytea) > 0 THEN $2 ELSE g_b END,
+		    participant_protocol_json = $3::jsonb
+		WHERE id = $1
+	`, id, gb, string(participantProtoJSON))
+	if err != nil {
+		return nil, err
+	}
+	return s.GetPhoneCall(ctx, id)
+}
+
+func (s *Store) ConfirmPhoneCall(ctx context.Context, id int64, ga []byte, keyFP int64, adminProtoJSON []byte) (*PhoneCallRow, error) {
+	protoStr := string(adminProtoJSON)
+	if len(adminProtoJSON) == 0 {
+		protoStr = ""
+	}
+	_, err := s.pool.Exec(ctx, `
+		UPDATE phone_calls
+		SET state = 'active',
+		    g_a_or_b = CASE WHEN $2::bytea IS NOT NULL AND length($2::bytea) > 0 THEN $2 ELSE g_a_or_b END,
+		    key_fingerprint = CASE WHEN $3 <> 0 THEN $3 ELSE key_fingerprint END,
+		    admin_protocol_json = CASE WHEN $4 <> '' THEN $4::jsonb ELSE admin_protocol_json END
+		WHERE id = $1
+	`, id, ga, keyFP, protoStr)
+	if err != nil {
+		return nil, err
+	}
+	return s.GetPhoneCall(ctx, id)
 }
 
 func (s *Store) UpdatePhoneCallState(ctx context.Context, id int64, state string, gOrB []byte, keyFP int64) (*PhoneCallRow, error) {

@@ -345,6 +345,23 @@ func (s *Store) CheckLoginToken(ctx context.Context, token []byte) (accepted boo
 	return accepted, userID, expiresAt, err
 }
 
+func (s *Store) GetAcceptedLoginTokenForAuthKey(ctx context.Context, authKeyID int64) (userID int64, found bool, err error) {
+	err = s.pool.QueryRow(ctx, `
+		SELECT user_id FROM auth_login_tokens
+		WHERE auth_key_id = $1 AND accepted = TRUE AND user_id > 0 AND expires_at > NOW()
+		ORDER BY created_at DESC LIMIT 1
+	`, authKeyID).Scan(&userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	}
+	return userID, true, err
+}
+
+func (s *Store) ConsumeLoginTokensForAuthKey(ctx context.Context, authKeyID int64) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM auth_login_tokens WHERE auth_key_id = $1`, authKeyID)
+	return err
+}
+
 // Sequences
 func (s *Store) NextID(ctx context.Context, name string) (int64, error) {
 	var val int64

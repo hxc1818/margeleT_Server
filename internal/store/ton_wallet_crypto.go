@@ -305,6 +305,55 @@ func DecodeWalletTrampolineCodeHash() ([32]byte, uint16, error) {
 	return walletCodeHash, walletCodeDep, walletCodeErr
 }
 
+// WalletTrampolineCodeHashB64 returns the base64 representation hash of the
+// canonical TON rev00 wallet trampoline code cell.
+func WalletTrampolineCodeHashB64() string {
+	codeHash, _, err := DecodeWalletTrampolineCodeHash()
+	if err != nil {
+		return ""
+	}
+	return base64.StdEncoding.EncodeToString(codeHash[:])
+}
+
+func buildWalletRev00DataCell(seqno uint32, anchorPub []byte) ([41]byte, [43]byte, [32]byte) {
+	var dataCell [41]byte
+	dataCell[0] = 0x00 // rev 0
+	binary.BigEndian.PutUint32(dataCell[1:5], seqno)
+	binary.BigEndian.PutUint32(dataCell[5:9], WalletSubwalletIDDefault)
+	copy(dataCell[9:41], anchorPub)
+
+	var dataRepr [43]byte
+	dataRepr[0] = 0x00 // d1: 0 refs, ordinary, level 0
+	dataRepr[1] = 0x52 // d2: 328 bits -> floor(41) + ceil(41) = 82 = 0x52
+	copy(dataRepr[2:], dataCell[:])
+	dataHash := sha256.Sum256(dataRepr[:])
+	return dataCell, dataRepr, dataHash
+}
+
+// BuildWalletRev00DataBOC encodes the canonical TON rev00 wallet data cell for
+// the given seqno and 32-byte anchor Ed25519 public key into a single-cell
+// standard BOC and returns both base64 BOC and base64 representation hash.
+func BuildWalletRev00DataBOC(seqno uint32, pubKey []byte) (bocB64 string, hashB64 string, err error) {
+	if len(pubKey) != ed25519.PublicKeySize {
+		return "", "", fmt.Errorf("anchor public key must be 32 bytes, got %d", len(pubKey))
+	}
+	_, dataRepr, dataHash := buildWalletRev00DataCell(seqno, pubKey)
+
+	// Single-cell standard TON BOC (magic 0xb5ee9c72, size_bytes=1, off_bytes=1).
+	var boc [11 + 43]byte
+	binary.BigEndian.PutUint32(boc[0:4], 0xb5ee9c72)
+	boc[4] = 0x01 // flags=0, size_bytes=1
+	boc[5] = 0x01 // off_bytes=1
+	boc[6] = 1    // cells=1
+	boc[7] = 1    // roots=1
+	boc[8] = 0    // absent=0
+	boc[9] = byte(len(dataRepr))
+	boc[10] = 0 // root[0]=0
+	copy(boc[11:], dataRepr[:])
+
+	return base64.StdEncoding.EncodeToString(boc[:]), base64.StdEncoding.EncodeToString(dataHash[:]), nil
+}
+
 // DeriveWalletRev00Address derives the canonical TON Wallet rev00 (trampoline)
 // non-bounceable friendly (UQ...) and raw (0:<hex>) addresses for a 32-byte
 // anchor Ed25519 public key using WALLET_SUBWALLET_ID_DEFAULT.
@@ -317,17 +366,7 @@ func DeriveWalletRev00Address(anchorPub []byte) (uq string, raw string, err erro
 		return "", "", err
 	}
 
-	var dataCell [41]byte
-	dataCell[0] = 0x00 // rev 0
-	binary.BigEndian.PutUint32(dataCell[1:5], 0)
-	binary.BigEndian.PutUint32(dataCell[5:9], WalletSubwalletIDDefault)
-	copy(dataCell[9:41], anchorPub)
-
-	var dataRepr [43]byte
-	dataRepr[0] = 0x00 // d1: 0 refs, ordinary, level 0
-	dataRepr[1] = 0x52 // d2: 328 bits -> floor(41) + ceil(41) = 82 = 0x52
-	copy(dataRepr[2:], dataCell[:])
-	dataHash := sha256.Sum256(dataRepr[:])
+	_, _, dataHash := buildWalletRev00DataCell(0, anchorPub)
 
 	var stateInitRepr [71]byte
 	stateInitRepr[0] = 0x02 // d1: 2 refs, ordinary, level 0

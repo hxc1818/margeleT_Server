@@ -255,3 +255,80 @@ func TestParseTONTransferBOCMultiCellRev00(t *testing.T) {
 			ok, gotDest, destUQ, gotAmt, wantAmount, gotHash)
 	}
 }
+
+func TestBuildWalletRev00DataBOC(t *testing.T) {
+	pub := make([]byte, 32)
+	for i := range pub {
+		pub[i] = byte(i + 1)
+	}
+	if codeHash := WalletTrampolineCodeHashB64(); codeHash == "" {
+		t.Fatal("WalletTrampolineCodeHashB64 returned empty string")
+	}
+	bocB64, hashB64, err := BuildWalletRev00DataBOC(42, pub)
+	if err != nil {
+		t.Fatalf("BuildWalletRev00DataBOC: %v", err)
+	}
+	if bocB64 == "" || hashB64 == "" {
+		t.Fatalf("expected non-empty boc/hash, got %q / %q", bocB64, hashB64)
+	}
+	decodedHash, depth, err := DecodeBOCRootHash(bocB64)
+	if err != nil {
+		t.Fatalf("DecodeBOCRootHash(dataBOC): %v", err)
+	}
+	if depth != 0 {
+		t.Fatalf("expected depth=0, got %d", depth)
+	}
+	if got := base64.StdEncoding.EncodeToString(decodedHash[:]); got != hashB64 {
+		t.Fatalf("data hash mismatch: %s vs %s", got, hashB64)
+	}
+}
+
+func TestParseTONTransferBOCPrioritizesStartZeroOverSignatureFalsePositive(t *testing.T) {
+	destUQ, _, err := DeriveWalletRev00Address(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoyUQ, _, err := DeriveWalletRev00Address(bytesRepeatByte(0xAB, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wantAmount = int64(12_345_678_900)
+	realSingle := BuildTestTransferBOC(destUQ, wantAmount)
+	cell1 := realSingle[12:]
+
+	decoySingle := BuildTestTransferBOC(decoyUQ, 999_000_000)
+	decoyPayload := decoySingle[14:] // strip d1, d2 of single-cell BOC
+	// Put a 5-byte prefix + decoy payload into cell0 (making false-positive match at non-zero bit offset in signature cell).
+	sig := append([]byte{0xFF, 0xAA, 0xBB, 0xCC, 0xDD}, decoyPayload...)
+	cell0 := append([]byte{0x01, byte(len(sig) * 2)}, sig...)
+	cell0 = append(cell0, 0x01) // ref -> cell1
+
+	totSize := len(cell0) + len(cell1)
+	var hdr [12]byte
+	binary.BigEndian.PutUint32(hdr[0:4], 0xb5ee9c72)
+	hdr[4] = 0x01
+	hdr[5] = 0x02
+	hdr[6] = 2
+	hdr[7] = 1
+	hdr[8] = 0
+	binary.BigEndian.PutUint16(hdr[9:11], uint16(totSize))
+	hdr[11] = 0
+
+	var multi []byte
+	multi = append(multi, hdr[:]...)
+	multi = append(multi, cell0...)
+	multi = append(multi, cell1...)
+
+	gotDest, gotAmt, _, ok := ParseTONTransferBOC(multi)
+	if !ok || gotDest != destUQ || gotAmt != wantAmount {
+		t.Fatalf("expected real cell1 transfer (%s, %d), got ok=%v dest=%q amt=%d", destUQ, wantAmount, ok, gotDest, gotAmt)
+	}
+}
+
+func bytesRepeatByte(b byte, n int) []byte {
+	out := make([]byte, n)
+	for i := range out {
+		out[i] = b
+	}
+	return out
+}

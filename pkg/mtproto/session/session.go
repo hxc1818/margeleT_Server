@@ -187,7 +187,7 @@ func (s *Server) ServeConn(ctx context.Context, rawConn *transport.Conn) {
 
 	startPush := func(userID, authKeyID int64) {
 		stopPush()
-		if s.bus == nil || userID == 0 {
+		if s.bus == nil || (userID == 0 && authKeyID == 0) {
 			return
 		}
 		ch, unsub := s.bus.Subscribe(userID, authKeyID)
@@ -274,9 +274,7 @@ func (s *Server) ServeConn(ctx context.Context, rawConn *transport.Conn) {
 			currentSalt = curSalt
 			validSalts = saltMap
 			mu.Unlock()
-			if rec.UserID != 0 {
-				startPush(rec.UserID, rec.AuthKeyID)
-			}
+			startPush(rec.UserID, rec.AuthKeyID)
 		}
 
 		mu.Lock()
@@ -339,11 +337,7 @@ func (s *Server) ServeConn(ctx context.Context, rawConn *transport.Conn) {
 			}
 			mu.Unlock()
 			sc.UserID = uid
-			if uid != 0 {
-				startPush(uid, recSnapshot.AuthKeyID)
-			} else {
-				stopPush()
-			}
+			startPush(uid, recSnapshot.AuthKeyID)
 		}
 
 		s.handleEnvelope(ctx, sc, env.MsgID, env.Payload, sendEncrypted, func(layer int32, dm, sv, av, lc string) {

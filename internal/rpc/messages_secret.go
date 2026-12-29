@@ -3,7 +3,6 @@ package rpc
 import (
 	"context"
 	"crypto/rand"
-	"sync/atomic"
 	"time"
 
 	"github.com/hxc1818/margeleT_Server/internal/store"
@@ -11,12 +10,6 @@ import (
 	"github.com/hxc1818/margeleT_Server/pkg/mtproto/session"
 	"github.com/hxc1818/margeleT_Server/pkg/tl"
 )
-
-var secretQTSSeq atomic.Int32
-
-func nextSecretQTS() int32 {
-	return secretQTSSeq.Add(1)
-}
 
 func (r *Router) registerMessagesSecret() {
 	r.register(&tl.MessagesGetDhConfigRequest{}, r.messagesGetDhConfig)
@@ -67,6 +60,9 @@ func (r *Router) messagesRequestEncryption(ctx context.Context, sc *session.Sess
 	if err != nil || targetID == 0 {
 		return nil, &session.RPCError{Code: 400, Message: "USER_ID_INVALID"}
 	}
+	if err := r.checkUserBlocked(ctx, uid, targetID); err != nil {
+		return nil, err
+	}
 	row, err := r.store.CreateSecretChat(ctx, uid, targetID, in.GA)
 	if err != nil {
 		return nil, &session.RPCError{Code: 500, Message: "ENCRYPTION_CREATE_FAILED"}
@@ -116,13 +112,22 @@ func (r *Router) messagesAcceptEncryption(ctx context.Context, sc *session.Sessi
 		return nil, &session.RPCError{Code: 400, Message: "ENCRYPTION_ID_INVALID"}
 	}
 	now := int32(row.Date.Unix())
-	active := &tl.EncryptedChat{
+	toAdmin := &tl.EncryptedChat{
 		Id:             row.ID,
 		AccessHash:     row.AccessHash,
 		Date:           now,
 		AdminId:        row.AdminID,
 		ParticipantId:  row.ParticipantID,
-		GAOrB:          row.GAOrB,
+		GAOrB:          row.GAOrB, // Bob's g_b delivered to initiator Alice
+		KeyFingerprint: row.KeyFingerprint,
+	}
+	toParticipant := &tl.EncryptedChat{
+		Id:             row.ID,
+		AccessHash:     row.AccessHash,
+		Date:           now,
+		AdminId:        row.AdminID,
+		ParticipantId:  row.ParticipantID,
+		GAOrB:          row.GA, // Alice's g_a returned to accepting participant Bob
 		KeyFingerprint: row.KeyFingerprint,
 	}
 	if r.bus != nil {
@@ -130,7 +135,7 @@ func (r *Router) messagesAcceptEncryption(ctx context.Context, sc *session.Sessi
 		r.bus.PublishToUser(row.AdminID, 0, &tl.Updates{
 			Updates: []tl.UpdateClass{
 				&tl.UpdateEncryption{
-					Chat: active,
+					Chat: toAdmin,
 					Date: now,
 				},
 			},
@@ -138,7 +143,7 @@ func (r *Router) messagesAcceptEncryption(ctx context.Context, sc *session.Sessi
 			Date:  now,
 		})
 	}
-	return active, nil
+	return toParticipant, nil
 }
 
 func (r *Router) messagesDiscardEncryption(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -292,13 +297,19 @@ func (r *Router) deliverEncryptedMessage(
 			File:     file,
 		}
 	}
-	if r.bus != nil {
-		if other := secretChatCounterparty(row, senderID); other != 0 {
+	if other := secretChatCounterparty(row, senderID); other != 0 {
+		qts, qerr := r.store.AppendSecretQTSUpdate(ctx, other, func(qts int32) ([]byte, error) {
+			return tl.Marshal(&tl.UpdateNewEncryptedMessage{
+				Message: encMsg,
+				Qts:     qts,
+			})
+		})
+		if qerr == nil && r.bus != nil {
 			r.bus.PublishToUser(other, 0, &tl.Updates{
 				Updates: []tl.UpdateClass{
 					&tl.UpdateNewEncryptedMessage{
 						Message: encMsg,
-						Qts:     nextSecretQTS(),
+						Qts:     qts,
 					},
 				},
 				Date: now,
@@ -318,42 +329,48 @@ func (r *Router) resolveInputEncryptedFile(ctx context.Context, sc *session.Sess
 			DcId:       dc,
 		}
 	case *tl.InputEncryptedFileUploaded:
-		size := int64(0)
-		parts, _ := r.store.ListUploadParts(ctx, sc.AuthKeyID, v.Id)
-		for _, p := range parts {
-			size += int64(p.Size)
-		}
-		if fr, err := r.store.SaveFile(ctx, store.FileRow{
-			ID:        v.Id,
-			OwnerID:   sc.UserID,
-			FileName:  "encrypted.bin",
-			MimeType:  "application/octet-stream",
-			Size:      size,
-		}); err == nil && fr != nil {
-			return &tl.EncryptedFile{
-				Id:             fr.ID,
-				AccessHash:     fr.AccessHash,
-				Size:           fr.Size,
-				DcId:           dc,
-				KeyFingerprint: v.KeyFingerprint,
-			}
-		}
-		return &tl.EncryptedFile{
-			Id:             v.Id,
-			AccessHash:     v.Id ^ 0x51a7,
-			Size:           size,
-			DcId:           dc,
-			KeyFingerprint: v.KeyFingerprint,
-		}
+		return r.assembleEncryptedParts(ctx, sc, v.Id, v.Md5Checksum, v.KeyFingerprint, dc)
 	case *tl.InputEncryptedFileBigUploaded:
-		return &tl.EncryptedFile{
-			Id:             v.Id,
-			AccessHash:     v.Id ^ 0x51a7,
-			DcId:           dc,
-			KeyFingerprint: v.KeyFingerprint,
-		}
+		return r.assembleEncryptedParts(ctx, sc, v.Id, "", v.KeyFingerprint, dc)
 	default:
 		return &tl.EncryptedFileEmpty{}
+	}
+}
+
+func (r *Router) assembleEncryptedParts(ctx context.Context, sc *session.SessionContext, clientFileID int64, md5sum string, keyFP int32, dc int32) tl.EncryptedFileClass {
+	parts, _ := r.store.ListUploadParts(ctx, sc.AuthKeyID, clientFileID)
+	if len(parts) > 0 {
+		partPaths := make([]string, len(parts))
+		for i, p := range parts {
+			partPaths[i] = p.DataPath
+		}
+		if blobKey, totalSize, err := r.blob.AssembleParts(ctx, partPaths); err == nil {
+			_ = r.store.DeleteUploadParts(ctx, sc.AuthKeyID, clientFileID)
+			if fr, serr := r.store.SaveFile(ctx, store.FileRow{
+				OwnerID:     sc.UserID,
+				Kind:        "encrypted",
+				MimeType:    "application/octet-stream",
+				FileName:    "encrypted.bin",
+				Size:        totalSize,
+				MD5Checksum: md5sum,
+				BlobKey:     blobKey,
+				DCID:        dc,
+			}); serr == nil && fr != nil {
+				return &tl.EncryptedFile{
+					Id:             fr.ID,
+					AccessHash:     fr.AccessHash,
+					Size:           fr.Size,
+					DcId:           dc,
+					KeyFingerprint: keyFP,
+				}
+			}
+		}
+	}
+	return &tl.EncryptedFile{
+		Id:             clientFileID,
+		AccessHash:     clientFileID ^ 0x51a7,
+		DcId:           dc,
+		KeyFingerprint: keyFP,
 	}
 }
 
@@ -364,11 +381,37 @@ func secretChatCounterparty(row *store.SecretChatRow, selfID int64) int64 {
 	return row.AdminID
 }
 
-func (r *Router) messagesReceivedQueue(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) messagesReceivedQueue(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.VectorInt64{}, nil
+	in := req.(*tl.MessagesReceivedQueueRequest)
+	blobs, aerr := r.store.AckSecretQueue(ctx, uid, in.MaxQts)
+	if aerr != nil {
+		return &tl.VectorInt64{}, nil
+	}
+	randomIDs := make([]int64, 0, len(blobs))
+	for _, b := range blobs {
+		obj, uerr := tl.Unmarshal(b)
+		if uerr != nil {
+			continue
+		}
+		var em tl.EncryptedMessageClass
+		switch v := obj.(type) {
+		case *tl.UpdateNewEncryptedMessage:
+			em = v.Message
+		case tl.EncryptedMessageClass:
+			em = v
+		}
+		switch m := em.(type) {
+		case *tl.EncryptedMessage:
+			randomIDs = append(randomIDs, m.RandomId)
+		case *tl.EncryptedMessageService:
+			randomIDs = append(randomIDs, m.RandomId)
+		}
+	}
+	return &tl.VectorInt64{Items: randomIDs}, nil
 }
 
 func (r *Router) messagesReportEncryptedSpam(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {

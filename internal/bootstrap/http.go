@@ -68,19 +68,36 @@ func Mount(mux *http.ServeMux, entries []ServerEntry, signingKey ed25519.Private
 
 const selfHostedPayHTML = `<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>margeleT Self-Hosted Checkout</title>
+<title>margeleT GRAM Checkout</title>
 <style>body{font-family:system-ui,-apple-system,sans-serif;background:#17212b;color:#fff;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}
-.card{background:#232e3c;padding:24px;border-radius:14px;max-width:340px;width:90%;text-align:center;box-shadow:0 8px 24px rgba(0,0,0,.35)}
+.card{background:#232e3c;padding:24px;border-radius:14px;max-width:360px;width:90%;text-align:center;box-shadow:0 8px 24px rgba(0,0,0,.35)}
+.badge{display:inline-block;background:#2b5278;color:#7cc2ff;font-size:12px;font-weight:600;padding:4px 10px;border-radius:999px;margin-bottom:10px}
+.amt{font-size:22px;font-weight:700;margin:8px 0 4px}
 button{background:#5288c1;color:#fff;border:0;border-radius:10px;padding:12px 20px;font-size:15px;font-weight:600;cursor:pointer;width:100%;margin-top:16px}
-p{color:#8fa2b7;font-size:14px}</style></head>
-<body><div class="card"><h3>margeleT Test Checkout</h3>
-<p>Self-hosted local card confirmation (no real charge).</p>
-<button id="payBtn" onclick="submitPay()">Confirm Payment</button></div>
+p{color:#8fa2b7;font-size:14px;margin:6px 0}</style></head>
+<body><div class="card"><div class="badge">GRAM Wallet Checkout</div><h3 id="title">margeleT Checkout</h3>
+<div class="amt" id="gramAmt">Paid via GRAM</div>
+<p id="fiatDesc">Equivalent amount will be deducted from your GRAM wallet balance.</p>
+<button id="payBtn" onclick="submitPay()">Confirm Payment with GRAM</button></div>
 <script>
+(function(){
+  var q = new URLSearchParams(window.location.search);
+  var t = q.get("title");
+  var g = q.get("gram");
+  var cur = q.get("currency");
+  var amt = q.get("amount");
+  if (t) document.getElementById("title").textContent = t;
+  if (g) document.getElementById("gramAmt").textContent = g;
+  if (cur && amt) {
+    document.getElementById("fiatDesc").textContent = "Invoice total (" + cur + " " + amt + " minor units) settled in equivalent GRAM.";
+  }
+})();
 function submitPay(){
+  var g = new URLSearchParams(window.location.search).get("gram");
+  var cardTitle = g ? ("GRAM Wallet (" + g + ")") : "GRAM Wallet";
   var data = JSON.stringify({
-    credentials: { type: "card", token: "margelet_ok" },
-    title: "MargeleT Local Test Card •••• 4242"
+    credentials: { type: "gram_wallet", token: "gram_wallet_ok" },
+    title: cardTitle
   });
   try { if (window.TelegramWebviewProxy && TelegramWebviewProxy.postEvent) { TelegramWebviewProxy.postEvent("payment_form_submit", data); } } catch (e) {}
   try { if (window.external && window.external.notify) { window.external.notify(JSON.stringify({ eventType: "payment_form_submit", eventData: JSON.parse(data) })); } } catch (e) {}

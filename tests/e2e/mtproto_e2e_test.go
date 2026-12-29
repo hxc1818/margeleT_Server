@@ -280,6 +280,13 @@ func decodeVectorRPCResult(payload []byte) tl.Object {
 	if len(inner) < 8 || binary.LittleEndian.Uint32(inner[0:4]) != tl.VectorConstructorID {
 		return nil
 	}
+	count := binary.LittleEndian.Uint32(inner[4:8])
+	if count > 0 && int64(len(inner)-8) == int64(count)*8 {
+		v64 := &tl.VectorInt64{}
+		if err := v64.Decode(tl.NewBufferFromBytes(inner[4:])); err == nil {
+			return &tl.RPCResult{ReqMsgID: reqMsgID, Result: v64}
+		}
+	}
 	v := &tl.VectorInt32{}
 	if err := v.Decode(tl.NewBufferFromBytes(inner[4:])); err != nil {
 		return nil

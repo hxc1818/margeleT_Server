@@ -322,6 +322,103 @@ func (s *Store) DiscardSecretChat(ctx context.Context, chatID int32) error {
 	return err
 }
 
+func (s *Store) AppendSecretQTSUpdate(ctx context.Context, userID int64, buildUpdate func(qts int32) ([]byte, error)) (int32, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+
+	var qts int32
+	if err := tx.QueryRow(ctx, `UPDATE users SET qts = qts + 1 WHERE id = $1 RETURNING qts`, userID).Scan(&qts); err != nil {
+		return 0, err
+	}
+	raw, err := buildUpdate(qts)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO secret_qts_updates (user_id, qts, update_tl)
+		VALUES ($1, $2, $3)
+		ON CONFLICT (user_id, qts) DO UPDATE SET update_tl = EXCLUDED.update_tl
+	`, userID, qts, raw); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return qts, nil
+}
+
+func (s *Store) GetSecretQTSDifference(ctx context.Context, userID int64, fromQTS int32, limit int) ([][]byte, int32, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 100
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT qts, update_tl FROM secret_qts_updates
+		WHERE user_id = $1 AND qts > $2
+		ORDER BY qts ASC LIMIT $3
+	`, userID, fromQTS, limit)
+	if err != nil {
+		return nil, fromQTS, err
+	}
+	defer rows.Close()
+	var out [][]byte
+	lastQTS := fromQTS
+	for rows.Next() {
+		var q int32
+		var b []byte
+		if err := rows.Scan(&q, &b); err != nil {
+			return nil, lastQTS, err
+		}
+		out = append(out, b)
+		if q > lastQTS {
+			lastQTS = q
+		}
+	}
+	return out, lastQTS, rows.Err()
+}
+
+func (s *Store) AckSecretQueue(ctx context.Context, userID int64, maxQTS int32) ([][]byte, error) {
+	if maxQTS <= 0 {
+		return nil, nil
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	rows, err := tx.Query(ctx, `
+		SELECT update_tl FROM secret_qts_updates
+		WHERE user_id = $1 AND qts <= $2
+		ORDER BY qts ASC
+	`, userID, maxQTS)
+	if err != nil {
+		return nil, err
+	}
+	var out [][]byte
+	for rows.Next() {
+		var b []byte
+		if err := rows.Scan(&b); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM secret_qts_updates WHERE user_id = $1 AND qts <= $2`, userID, maxQTS); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // Drafts, Pins & Scheduled
 func (s *Store) SaveDraft(ctx context.Context, userID int64, peerType int16, peerID int64, text string) error {
 	_, err := s.pool.Exec(ctx, `

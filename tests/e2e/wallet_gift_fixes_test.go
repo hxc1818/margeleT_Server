@@ -194,8 +194,8 @@ func TestWalletBackupAndGiftFixesEndToEnd(t *testing.T) {
 	assertBoolCfg("stargifts_blocked", false)
 	assertBoolCfg("stars_purchase_blocked", false)
 	assertBoolCfg("stars_gifts_enabled", true)
-	if num, ok := cfgMap["ton_usd_rate"].(*tl.JsonNumber); !ok || num.Value != 3.0 {
-		t.Fatalf("expected ton_usd_rate=3.0, got %#v", cfgMap["ton_usd_rate"])
+	if num, ok := cfgMap["ton_usd_rate"].(*tl.JsonNumber); !ok || num.Value != 1.40 {
+		t.Fatalf("expected ton_usd_rate=1.40, got %#v", cfgMap["ton_usd_rate"])
 	}
 
 	// 2. Verify Star Gifts catalog returns 20 gifts with valid 512x512 3D WebP sticker documents.
@@ -328,8 +328,8 @@ func TestWalletBackupAndGiftFixesEndToEnd(t *testing.T) {
 		t.Fatalf("wallet.exportSecretPhrase: %v", err)
 	}
 	exportParts := exportObj.(*tl.WalletSecretPhraseParts)
-	if exportParts.Token == "" || len(exportParts.Dcs) < 1 {
-		t.Fatalf("invalid exportParts: %+v", exportParts)
+	if exportParts.Token == "" || len(exportParts.Dcs) != 3 {
+		t.Fatalf("invalid exportParts (want 3 DCs): %+v", exportParts)
 	}
 
 	var cliSeed [ed25519.SeedSize]byte
@@ -337,17 +337,37 @@ func TestWalletBackupAndGiftFixesEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	cliPub := ed25519.NewKeyFromSeed(cliSeed[:]).Public().(ed25519.PublicKey)
-	sealedObj, err := cliA.Invoke(&tl.WalletFetchEncryptedSecretPhrasePartRequest{
-		Token:     exportParts.Token,
-		PublicKey: []byte(cliPub),
-	})
-	if err != nil {
-		t.Fatalf("wallet.fetchEncryptedSecretPhrasePart: %v", err)
+	cliA.mu.Lock()
+	origSessID := cliA.sessionID
+	cliA.mu.Unlock()
+	openedShares := make([][]byte, 0, len(exportParts.Dcs))
+	for i := range exportParts.Dcs {
+		cliA.mu.Lock()
+		cliA.sessionID = origSessID + int64(i) + 1
+		cliA.mu.Unlock()
+		sealedObj, err := cliA.Invoke(&tl.WalletFetchEncryptedSecretPhrasePartRequest{
+			Token:     exportParts.Token,
+			PublicKey: []byte(cliPub),
+		})
+		if err != nil {
+			cliA.mu.Lock()
+			cliA.sessionID = origSessID
+			cliA.mu.Unlock()
+			t.Fatalf("wallet.fetchEncryptedSecretPhrasePart[%d]: %v", i, err)
+		}
+		sealedBytes := sealedObj.(*tl.WalletEncryptedSecretPhrasePart).Data
+		share, err := store.OpenWalletPhrasePart(cliSeed[:], sealedBytes)
+		if err != nil {
+			t.Fatalf("store.OpenWalletPhrasePart[%d]: %v", i, err)
+		}
+		openedShares = append(openedShares, share)
 	}
-	sealedBytes := sealedObj.(*tl.WalletEncryptedSecretPhrasePart).Data
-	plainSeed215, err := store.OpenWalletPhrasePart(cliSeed[:], sealedBytes)
+	cliA.mu.Lock()
+	cliA.sessionID = origSessID
+	cliA.mu.Unlock()
+	plainSeed215, err := store.CombineWalletSeedXOR(openedShares)
 	if err != nil {
-		t.Fatalf("store.OpenWalletPhrasePart: %v", err)
+		t.Fatalf("store.CombineWalletSeedXOR: %v", err)
 	}
 	exportedPhrase := strings.Join(strings.Fields(strings.TrimSpace(string(plainSeed215))), " ")
 	if !store.ValidateMnemonic(exportedPhrase) {
@@ -468,8 +488,8 @@ func TestWalletBackupAndGiftFixesEndToEnd(t *testing.T) {
 	txHashStr := traceObj["tx_hash"].(string)
 	txMap := emu["transactions"].(map[string]any)
 	txRoot := txMap[txHashStr].(map[string]any)
-	if txRoot["account"] != wantRaw || txRoot["total_fees"] != "5000000" {
-		t.Fatalf("unexpected emulateTrace txRoot: %+v", txRoot)
+	if txRoot["account"] != strings.ToUpper(wantRaw) || txRoot["total_fees"] != "5000000" {
+		t.Fatalf("unexpected emulateTrace txRoot: %+v (want %s)", txRoot, strings.ToUpper(wantRaw))
 	}
 	desc := txRoot["description"].(map[string]any)
 	if desc["aborted"] != false || !desc["compute_ph"].(map[string]any)["success"].(bool) || !desc["action"].(map[string]any)["success"].(bool) {

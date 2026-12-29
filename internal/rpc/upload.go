@@ -82,6 +82,16 @@ func (r *Router) uploadGetFile(ctx context.Context, sc *session.SessionContext, 
 		fileID = loc.Id
 	case *tl.InputPeerPhotoFileLocation:
 		fileID = loc.PhotoId
+	case *tl.InputEncryptedFileLocation:
+		fileID = loc.Id
+	case *tl.InputSecureFileLocation:
+		fileID = loc.Id
+	case *tl.InputStickerSetThumb:
+		return &tl.UploadFile{
+			Type:  &tl.StorageFileWebp{},
+			Mtime: 1700000000,
+			Bytes: starGiftStickerBytes(1),
+		}, nil
 	default:
 		return nil, &session.RPCError{Code: 400, Message: "LOCATION_INVALID"}
 	}

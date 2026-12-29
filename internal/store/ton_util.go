@@ -228,6 +228,12 @@ func ParseTONTransferBOC(boc []byte) (destUQ string, amountNano int64, msgHashHe
 		endCells = len(boc)
 	}
 
+	type parsedCell struct {
+		data   []byte
+		bitLen int
+	}
+	var cells []parsedCell
+
 	cellLimit := cellsCount
 	if cellLimit > 1024 {
 		cellLimit = 1024
@@ -262,88 +268,106 @@ func ParseTONTransferBOC(boc []byte) (destUQ string, amountNano int64, msgHashHe
 		if isExotic || len(cellData) < 35 {
 			continue
 		}
-		if dq, amt, found := scanInternalTransferMsg(cellData, (d2&1) != 0); found {
+		bitLen := len(cellData) * 8
+		if (d2&1) != 0 && len(cellData) > 0 {
+			if last := cellData[len(cellData)-1]; last != 0 {
+				bitLen -= bits.TrailingZeros8(last) + 1
+			}
+		}
+		if bitLen >= 280 {
+			cells = append(cells, parsedCell{data: cellData, bitLen: bitLen})
+		}
+	}
+
+	// Pass 1: exact start=0 with addr_none$00 src (canonical wallet internal_message_relaxed).
+	for _, c := range cells {
+		if dq, amt, found := matchInternalTransferAt(c.data, c.bitLen, 0, false); found {
 			return dq, amt, msgHashHex, true
+		}
+	}
+	// Pass 1b: exact start=0 allowing addr_std$10 src.
+	for _, c := range cells {
+		if dq, amt, found := matchInternalTransferAt(c.data, c.bitLen, 0, true); found {
+			return dq, amt, msgHashHex, true
+		}
+	}
+	// Pass 2: sliding bit-offset fallback across cells.
+	for _, c := range cells {
+		maxStart := c.bitLen - 280
+		for start := 1; start <= maxStart; start++ {
+			if dq, amt, found := matchInternalTransferAt(c.data, c.bitLen, start, true); found {
+				return dq, amt, msgHashHex, true
+			}
 		}
 	}
 	return "", 0, msgHashHex, false
 }
 
-func scanInternalTransferMsg(data []byte, padded bool) (destUQ string, amountNano int64, ok bool) {
-	bitLen := len(data) * 8
-	if padded && len(data) > 0 {
-		last := data[len(data)-1]
-		if last != 0 {
-			tz := bits.TrailingZeros8(last)
-			bitLen -= tz + 1
-		}
-	}
-	if bitLen < 280 {
+func matchInternalTransferAt(data []byte, bitLen int, start int, allowSrcStd bool) (destUQ string, amountNano int64, ok bool) {
+	if bitLen-start < 280 {
 		return "", 0, false
 	}
-	// Try common starting offsets for internal_message_relaxed / CommonMsgInfoRelaxed$0.
-	maxStart := bitLen - 280
-	for start := 0; start <= maxStart; start++ {
-		br := &tonBitReader{data: data, bitPos: start, bitLen: bitLen}
-		tag, ok1 := br.readBits(1)
-		if !ok1 || tag != 0 { // int_msg_info$0
-			continue
-		}
-		// Skip ihr_disabled, bounce, bounced (3 bits).
-		if _, ok2 := br.readBits(3); !ok2 {
-			continue
-		}
-		// Read src MsgAddressInt: addr_none$00 or addr_std$10.
-		srcTag, ok3 := br.readBits(2)
-		if !ok3 {
-			continue
-		}
-		switch srcTag {
-		case 0: // addr_none$00
-		case 2: // addr_std$10
-			anycast, okA := br.readBits(1)
-			if !okA || anycast != 0 {
-				continue
-			}
-			wc, okW := br.readBits(8)
-			if !okW || (wc != 0 && wc != 0xFF) {
-				continue
-			}
-			if _, okH := br.readBytes(32); !okH {
-				continue
-			}
-		default:
-			continue
-		}
-		// Read dest addr_std$10.
-		destTag, ok4 := br.readBits(2)
-		if !ok4 || destTag != 2 {
-			continue
+	br := &tonBitReader{data: data, bitPos: start, bitLen: bitLen}
+	tag, ok1 := br.readBits(1)
+	if !ok1 || tag != 0 { // int_msg_info$0
+		return "", 0, false
+	}
+	// Skip ihr_disabled, bounce, bounced (3 bits).
+	if _, ok2 := br.readBits(3); !ok2 {
+		return "", 0, false
+	}
+	// Read src MsgAddressInt: addr_none$00 or addr_std$10.
+	srcTag, ok3 := br.readBits(2)
+	if !ok3 {
+		return "", 0, false
+	}
+	switch srcTag {
+	case 0: // addr_none$00
+	case 2: // addr_std$10
+		if !allowSrcStd {
+			return "", 0, false
 		}
 		anycast, okA := br.readBits(1)
 		if !okA || anycast != 0 {
-			continue
+			return "", 0, false
 		}
-		wcBits, okW := br.readBits(8)
-		if !okW || (wcBits != 0 && wcBits != 0xFF) {
-			continue
+		wc, okW := br.readBits(8)
+		if !okW || (wc != 0 && wc != 0xFF) {
+			return "", 0, false
 		}
-		destHash, okH := br.readBytes(32)
-		if !okH {
-			continue
+		if _, okH := br.readBytes(32); !okH {
+			return "", 0, false
 		}
-		// Read Grams VarUInteger 16 (4-bit length k in bytes, followed by k*8 bits).
-		gramLen, okGL := br.readBits(4)
-		if !okGL || gramLen == 0 || gramLen > 8 {
-			continue
-		}
-		amtBits, okAmt := br.readBits(int(gramLen) * 8)
-		if !okAmt || amtBits == 0 || amtBits > 0x7fffffffffffffff {
-			continue
-		}
-		return encodeFriendlyTONAddress(0x51, int8(byte(wcBits)), destHash), int64(amtBits), true
+	default:
+		return "", 0, false
 	}
-	return "", 0, false
+	// Read dest addr_std$10.
+	destTag, ok4 := br.readBits(2)
+	if !ok4 || destTag != 2 {
+		return "", 0, false
+	}
+	anycast, okA := br.readBits(1)
+	if !okA || anycast != 0 {
+		return "", 0, false
+	}
+	wcBits, okW := br.readBits(8)
+	if !okW || (wcBits != 0 && wcBits != 0xFF) {
+		return "", 0, false
+	}
+	destHash, okH := br.readBytes(32)
+	if !okH {
+		return "", 0, false
+	}
+	// Read Grams VarUInteger 16 (4-bit length k in bytes, followed by k*8 bits).
+	gramLen, okGL := br.readBits(4)
+	if !okGL || gramLen == 0 || gramLen > 8 {
+		return "", 0, false
+	}
+	amtBits, okAmt := br.readBits(int(gramLen) * 8)
+	if !okAmt || amtBits == 0 || amtBits > 0x7fffffffffffffff {
+		return "", 0, false
+	}
+	return encodeFriendlyTONAddress(0x51, int8(byte(wcBits)), destHash), int64(amtBits), true
 }
 
 // BuildTestTransferBOC constructs a valid TON BOC containing an int_msg_info$0 transfer

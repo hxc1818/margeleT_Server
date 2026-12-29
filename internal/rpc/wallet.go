@@ -69,12 +69,15 @@ func (r *Router) walletBoolOK(_ context.Context, sc *session.SessionContext, _ t
 type walletExportEntry struct {
 	userID    int64
 	mnemonic  string
+	shares    [3][]byte
+	dcAssign  map[[2]int64]int
+	nextDC    int
 	expiresAt time.Time
 }
 
 var (
 	walletExportMu sync.Mutex
-	walletExports  = make(map[string]walletExportEntry)
+	walletExports  = make(map[string]*walletExportEntry)
 )
 
 func walletBackupHolderDCKey(dc int32) ([ed25519.SeedSize]byte, ed25519.PublicKey) {
@@ -301,6 +304,14 @@ func (r *Router) walletExportSecretPhrase(ctx context.Context, sc *session.Sessi
 	if !w.BackupEnabled || strings.TrimSpace(w.Mnemonic) == "" {
 		return nil, &session.RPCError{Code: 400, Message: "BACKUP_NOT_ENABLED"}
 	}
+	seed215, err := store.FormatWalletPhraseSeed215(w.Mnemonic)
+	if err != nil {
+		return nil, &session.RPCError{Code: 500, Message: "WALLET_ERROR"}
+	}
+	parts, err := store.SplitWalletSeedXOR(seed215, 3)
+	if err != nil || len(parts) != 3 {
+		return nil, &session.RPCError{Code: 500, Message: "WALLET_ERROR"}
+	}
 	token := randomHex(16)
 	now := time.Now()
 	walletExportMu.Lock()
@@ -309,20 +320,18 @@ func (r *Router) walletExportSecretPhrase(ctx context.Context, sc *session.Sessi
 			delete(walletExports, k)
 		}
 	}
-	walletExports[token] = walletExportEntry{
+	walletExports[token] = &walletExportEntry{
 		userID:    uid,
 		mnemonic:  w.Mnemonic,
+		shares:    [3][]byte{parts[0], parts[1], parts[2]},
+		dcAssign:  make(map[[2]int64]int),
 		expiresAt: now.Add(5 * time.Minute),
 	}
 	walletExportMu.Unlock()
 
-	dcID := int32(r.cfg.DCID)
-	if dcID <= 0 {
-		dcID = 1
-	}
 	return &tl.WalletSecretPhraseParts{
 		Token: token,
-		Dcs:   []int32{dcID},
+		Dcs:   []int32{1, 2, 3},
 	}, nil
 }
 
@@ -337,15 +346,23 @@ func (r *Router) walletFetchEncryptedSecretPhrasePart(_ context.Context, sc *ses
 	}
 	walletExportMu.Lock()
 	entry, ok := walletExports[in.Token]
+	var share []byte
+	valid := ok && entry != nil && entry.userID == uid && !time.Now().After(entry.expiresAt)
+	if valid {
+		sessKey := [2]int64{sc.AuthKeyID, sc.SessionID}
+		idx, assigned := entry.dcAssign[sessKey]
+		if !assigned {
+			idx = entry.nextDC % 3
+			entry.dcAssign[sessKey] = idx
+			entry.nextDC++
+		}
+		share = entry.shares[idx]
+	}
 	walletExportMu.Unlock()
-	if !ok || entry.userID != uid || time.Now().After(entry.expiresAt) {
+	if !valid || len(share) == 0 {
 		return nil, &session.RPCError{Code: 400, Message: "TOKEN_INVALID"}
 	}
-	seed215, err := store.FormatWalletPhraseSeed215(entry.mnemonic)
-	if err != nil {
-		return nil, &session.RPCError{Code: 500, Message: "WALLET_ERROR"}
-	}
-	sealed, err := store.SealWalletPhrasePart(in.PublicKey, seed215)
+	sealed, err := store.SealWalletPhrasePart(in.PublicKey, share)
 	if err != nil {
 		return nil, &session.RPCError{Code: 400, Message: "PUBLIC_KEY_INVALID"}
 	}
@@ -863,6 +880,61 @@ func extractToncenterAddresses(q url.Values, body map[string]any) []string {
 	return out
 }
 
+func upperRawTONAddress(addr string) string {
+	raw, _, ok := store.NormalizeTONAddress(addr)
+	if !ok || raw == "" {
+		return "0:" + strings.Repeat("0", 64)
+	}
+	if idx := strings.IndexByte(raw, ':'); idx >= 0 {
+		return raw[:idx+1] + strings.ToUpper(raw[idx+1:])
+	}
+	return strings.ToUpper(raw)
+}
+
+func walletAccountCodeData(w *store.WalletRow) (codeB64, dataB64, codeHashB64, dataHashB64 string) {
+	if w == nil || w.UserID == 0 {
+		return "", "", "", ""
+	}
+	codeB64 = store.WalletTrampolineCodeB64
+	codeHashB64 = store.WalletTrampolineCodeHashB64()
+	if len(w.PublicKey) == ed25519.PublicKeySize {
+		if dboc, dhash, err := store.BuildWalletRev00DataBOC(uint32(max(0, int(w.Seqno))), w.PublicKey); err == nil {
+			dataB64 = dboc
+			dataHashB64 = dhash
+		}
+	}
+	return codeB64, dataB64, codeHashB64, dataHashB64
+}
+
+func buildRunGetMethodStack(fnName string, w *store.WalletRow) []any {
+	seqno := int32(0)
+	var pub []byte
+	if w != nil {
+		seqno = w.Seqno
+		pub = w.PublicKey
+	}
+	seqHex := fmt.Sprintf("0x%x", seqno)
+	subwalletHex := fmt.Sprintf("0x%x", store.WalletSubwalletIDDefault)
+	pubHex := "0x0"
+	if len(pub) > 0 {
+		pubHex = "0x" + new(big.Int).SetBytes(pub).Text(16)
+	}
+	switch strings.ToLower(strings.TrimSpace(fnName)) {
+	case "get_public_key":
+		return []any{[]any{"num", pubHex}}
+	case "get_subwallet_id":
+		return []any{[]any{"num", subwalletHex}}
+	case "get_wallet_data":
+		return []any{
+			[]any{"num", seqHex},
+			[]any{"num", subwalletHex},
+			[]any{"num", pubHex},
+		}
+	default:
+		return []any{[]any{"num", seqHex}}
+	}
+}
+
 func addToAddressBook(book map[string]any, uqAddr string) {
 	if uqAddr == "" {
 		return
@@ -874,6 +946,7 @@ func addToAddressBook(book map[string]any, uqAddr string) {
 	}
 	entry := map[string]any{"user_friendly": uq}
 	book[raw] = entry
+	book[upperRawTONAddress(raw)] = entry
 	book[uq] = entry
 }
 
@@ -953,15 +1026,19 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 			if rw.UserID != 0 {
 				st = "active"
 			}
+			_, _, codeHashB64, dataHashB64 := walletAccountCodeData(rw)
 			addToAddressBook(book, rw.Address)
 			ws = append(ws, map[string]any{
-				"address":             rw.Address,
-				"balance":             strconv.FormatInt(rw.BalanceNano, 10),
-				"status":              st,
-				"wallet_type":         "wallet",
-				"seqno":               rw.Seqno,
-				"wallet_id":           int64(store.WalletSubwalletIDDefault),
-				"last_transaction_lt": strconv.FormatInt(now, 10),
+				"address":               rw.Address,
+				"balance":               strconv.FormatInt(rw.BalanceNano, 10),
+				"status":                st,
+				"wallet_type":           "wallet",
+				"seqno":                 rw.Seqno,
+				"wallet_id":             int64(store.WalletSubwalletIDDefault),
+				"code_hash":             codeHashB64,
+				"data_hash":             dataHashB64,
+				"last_transaction_lt":   strconv.FormatInt(now, 10),
+				"last_transaction_hash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
 			})
 		}
 		resp = map[string]any{"wallets": ws, "address_book": book}
@@ -973,13 +1050,19 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 			if rw.UserID != 0 {
 				st = "active"
 			}
+			codeB64, dataB64, codeHashB64, dataHashB64 := walletAccountCodeData(rw)
 			addToAddressBook(book, rw.Address)
 			accts = append(accts, map[string]any{
-				"address":             rw.Address,
-				"account_state_hash":  "0000000000000000000000000000000000000000000000000000000000000000",
-				"balance":             strconv.FormatInt(rw.BalanceNano, 10),
-				"status":              st,
-				"last_transaction_lt": strconv.FormatInt(now, 10),
+				"address":               rw.Address,
+				"account_state_hash":    "0000000000000000000000000000000000000000000000000000000000000000",
+				"balance":               strconv.FormatInt(rw.BalanceNano, 10),
+				"status":                st,
+				"code_hash":             codeHashB64,
+				"data_hash":             dataHashB64,
+				"code_boc":              codeB64,
+				"data_boc":              dataB64,
+				"last_transaction_lt":   strconv.FormatInt(now, 10),
+				"last_transaction_hash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
 			})
 		}
 		resp = map[string]any{"accounts": accts, "address_book": book}
@@ -1001,14 +1084,18 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 		if status == "active" {
 			v2State = "active"
 		}
+		codeB64, dataB64, codeHashB64, dataHashB64 := walletAccountCodeData(primaryW)
 		resp = map[string]any{
 			"ok": true,
 			"result": map[string]any{
 				"@type":       "raw.fullAccountState",
 				"balance":     balStr,
 				"state":       v2State,
-				"code":        "",
-				"data":        "",
+				"code":        codeB64,
+				"data":        dataB64,
+				"code_hash":   codeHashB64,
+				"data_hash":   dataHashB64,
+				"frozen_hash": "",
 				"sync_utime":  now,
 				"last_transaction_id": map[string]any{
 					"@type": "internal.transactionId",
@@ -1018,19 +1105,53 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 			},
 		}
 	case strings.Contains(ep, "emulatetrace"):
-		txHash := randomHex(32)
+		txHash := base64.StdEncoding.EncodeToString([]byte(randomHex(16)))
+		var parsedDestUQ string
+		var parsedAmt int64
 		if bocStr, ok := payloadMap["boc"].(string); ok && strings.TrimSpace(bocStr) != "" {
 			if b, berr := base64.StdEncoding.DecodeString(strings.TrimSpace(bocStr)); berr == nil && len(b) > 0 {
 				sum := sha256.Sum256(b)
 				txHash = base64.StdEncoding.EncodeToString(sum[:])
+				if dq, amt, _, found := store.ParseTONTransferBOC(b); found {
+					parsedDestUQ = dq
+					parsedAmt = amt
+				}
 			}
 		}
-		rawAcct, _, ok := store.NormalizeTONAddress(addr)
-		if !ok || rawAcct == "" {
-			rawAcct = "0:" + strings.Repeat("0", 64)
+		rawUpper := upperRawTONAddress(addr)
+		book := map[string]any{}
+		if addr != "" {
+			_, uq, ok := store.NormalizeTONAddress(addr)
+			if !ok {
+				uq = addr
+			}
+			book[rawUpper] = map[string]any{"user_friendly": uq}
+		}
+		outMsgs := []any{}
+		afterBal := bal
+		if parsedDestUQ != "" && parsedAmt > 0 {
+			destUpper := upperRawTONAddress(parsedDestUQ)
+			book[destUpper] = map[string]any{"user_friendly": parsedDestUQ}
+			if afterBal >= parsedAmt {
+				afterBal -= parsedAmt
+			}
+			outHashSum := sha256.Sum256([]byte(txHash + ":" + destUpper))
+			outMsgs = append(outMsgs, map[string]any{
+				"hash":        base64.StdEncoding.EncodeToString(outHashSum[:]),
+				"source":      rawUpper,
+				"destination": destUpper,
+				"value":       strconv.FormatInt(parsedAmt, 10),
+				"fwd_fee":     "200000",
+				"ihr_fee":     "0",
+				"created_lt":  strconv.FormatInt(now+1, 10),
+				"opcode":      "0x00000000",
+				"bounced":     false,
+				"bounce":      true,
+			})
 		}
 		resp = map[string]any{
-			"mc_block_seqno": 42000000,
+			"mc_block_seqno":     42000000,
+			"transactions_order": []any{txHash},
 			"trace": map[string]any{
 				"tx_hash":  txHash,
 				"in_msg":   nil,
@@ -1038,8 +1159,21 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 			},
 			"transactions": map[string]any{
 				txHash: map[string]any{
-					"account":    rawAcct,
+					"account":    rawUpper,
+					"hash":       txHash,
+					"lt":         strconv.FormatInt(now, 10),
+					"now":        now,
 					"total_fees": "5000000",
+					"in_msg":     nil,
+					"out_msgs":   outMsgs,
+					"account_state_before": map[string]any{
+						"balance":        balStr,
+						"account_status": status,
+					},
+					"account_state_after": map[string]any{
+						"balance":        strconv.FormatInt(afterBal, 10),
+						"account_status": status,
+					},
 					"description": map[string]any{
 						"type":    "ord",
 						"aborted": false,
@@ -1056,6 +1190,7 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 					},
 				},
 			},
+			"address_book":  book,
 			"actions":       []any{},
 			"is_incomplete": false,
 		}
@@ -1075,13 +1210,9 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 			}
 		}
 		tBalStr := balStr
-		tSeqno := seqno
-		var tPub []byte
 		tState := "uninitialized"
 		if targetW != nil {
 			tBalStr = strconv.FormatInt(targetW.BalanceNano, 10)
-			tSeqno = targetW.Seqno
-			tPub = targetW.PublicKey
 			if targetW.UserID != 0 {
 				tState = "active"
 			}
@@ -1089,14 +1220,6 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 		switch strings.ToLower(strings.TrimSpace(method)) {
 		case "rungetmethod":
 			fnName, _ := params["method"].(string)
-			valHex := fmt.Sprintf("0x%x", tSeqno)
-			if strings.EqualFold(strings.TrimSpace(fnName), "get_public_key") {
-				if len(tPub) > 0 {
-					valHex = "0x" + new(big.Int).SetBytes(tPub).Text(16)
-				} else {
-					valHex = "0x0"
-				}
-			}
 			resp = map[string]any{
 				"ok":      true,
 				"id":      rpcID,
@@ -1105,7 +1228,7 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 					"@type":     "smc.runResult",
 					"gas_used":  1000,
 					"exit_code": 0,
-					"stack":     []any{[]any{"num", valHex}},
+					"stack":     buildRunGetMethodStack(fnName, targetW),
 				},
 			}
 		case "sendboc", "sendbocreturnhash":
@@ -1147,6 +1270,7 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 				},
 			}
 		case "getaddressinformation":
+			codeB64, dataB64, codeHashB64, dataHashB64 := walletAccountCodeData(targetW)
 			resp = map[string]any{
 				"ok":      true,
 				"id":      rpcID,
@@ -1155,8 +1279,11 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 					"@type":       "raw.fullAccountState",
 					"balance":     tBalStr,
 					"state":       tState,
-					"code":        "",
-					"data":        "",
+					"code":        codeB64,
+					"data":        dataB64,
+					"code_hash":   codeHashB64,
+					"data_hash":   dataHashB64,
+					"frozen_hash": "",
 					"sync_utime":  now,
 					"last_transaction_id": map[string]any{
 						"@type": "internal.transactionId",
@@ -1257,14 +1384,24 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 			},
 		}
 	case strings.Contains(ep, "rungetmethod"):
-		seqHex := fmt.Sprintf("0x%x", seqno)
+		fnName, _ := payloadMap["method"].(string)
+		if strings.TrimSpace(fnName) == "" {
+			fnName, _ = payloadMap["method_name"].(string)
+		}
+		if strings.TrimSpace(fnName) == "" {
+			fnName = q.Get("method")
+		}
+		stack := buildRunGetMethodStack(fnName, primaryW)
 		resp = map[string]any{
 			"ok":        true,
+			"gas_used":  1000,
 			"exit_code": 0,
-			"stack":     []any{[]any{"num", seqHex}},
+			"stack":     stack,
 			"result": map[string]any{
+				"@type":     "smc.runResult",
+				"gas_used":  1000,
 				"exit_code": 0,
-				"stack":     []any{[]any{"num", seqHex}},
+				"stack":     stack,
 			},
 		}
 	case strings.Contains(ep, "nft/items"):

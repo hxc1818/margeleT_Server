@@ -1472,6 +1472,19 @@ func (s *Store) TransferWalletByAddress(ctx context.Context, fromUID int64, toAd
 	return s.execWalletTransfer(ctx, fromW, toUID, toAddr, amountNano, feeNano, comment, msgHash)
 }
 
+// SpendWalletFunds atomically debits amountNano nanograms from userID's GRAM wallet
+// for fiat-denominated Premium, Stars, or invoice settlements.
+func (s *Store) SpendWalletFunds(ctx context.Context, userID int64, amountNano int64, comment string) (*WalletTxRow, error) {
+	if amountNano <= 0 {
+		return nil, ErrInvalidAmount
+	}
+	fromW, err := s.EnsureWallet(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	return s.execWalletTransfer(ctx, fromW, 0, "margeleT-treasury", amountNano, 0, comment, "")
+}
+
 func (s *Store) SetWalletBackup(ctx context.Context, userID int64, enabled bool) (*WalletRow, error) {
 	if _, err := s.EnsureWallet(ctx, userID); err != nil {
 		return nil, err

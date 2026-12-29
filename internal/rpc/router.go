@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"log"
 	"strings"
 
@@ -52,6 +53,7 @@ type Router struct {
 	bus        *bus.EventBus
 	ai         *ai.Client
 	reflector  *calls.Reflector
+	stunTurn   *calls.STUNTURNServer
 	sfu        *calls.SFU
 	codeSender CodeSender
 	logger     *log.Logger
@@ -67,13 +69,17 @@ func NewRouter(cfg *config.Config, st *store.Store, bs blob.BlobStore, eb *bus.E
 	if cs == nil {
 		cs = &LogCodeSender{Logger: logger}
 	}
+	sfu := calls.NewSFU()
+	if cfg != nil && cfg.AdvertiseHost != "" {
+		sfu.SetAdvertiseHost(cfg.AdvertiseHost)
+	}
 	r := &Router{
 		cfg:        cfg,
 		store:      st,
 		blob:       bs,
 		bus:        eb,
 		ai:         ai.NewClientFromEnv(),
-		sfu:        calls.NewSFU(),
+		sfu:        sfu,
 		codeSender: cs,
 		logger:     logger,
 		handlers:   make(map[uint32]registeredHandler),
@@ -115,6 +121,11 @@ func (r *Router) SetReflector(ref *calls.Reflector) {
 	r.reflector = ref
 }
 
+// SetSTUNTURN attaches a running STUN/TURN UDP relay server for VoIP WebRTC connections.
+func (r *Router) SetSTUNTURN(st *calls.STUNTURNServer) {
+	r.stunTurn = st
+}
+
 func (r *Router) register(proto tl.Function, fn HandlerFunc) {
 	r.handlers[proto.TypeID()] = registeredHandler{
 		name: proto.MethodName(),
@@ -122,10 +133,31 @@ func (r *Router) register(proto tl.Function, fn HandlerFunc) {
 	}
 }
 
+func isExpectedRPCError(msg string) bool {
+	switch msg {
+	case "AUTH_KEY_UNREGISTERED", "SESSION_PASSWORD_NEEDED", "PHONE_NUMBER_UNOCCUPIED",
+		"PHONE_CODE_INVALID", "PHONE_CODE_EXPIRED", "USERNAME_NOT_OCCUPIED",
+		"USER_PRIVACY_RESTRICTED", "PASSWORD_HASH_INVALID":
+		return true
+	}
+	return false
+}
+
 // HandleRPC implements session.RPCHandler.
 func (r *Router) HandleRPC(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
 	if h, ok := r.handlers[req.TypeID()]; ok {
-		return h.fn(ctx, sc, req)
+		res, err := h.fn(ctx, sc, req)
+		if err != nil {
+			var rpcErr *session.RPCError
+			if errors.As(err, &rpcErr) && rpcErr.Code >= 400 && !isExpectedRPCError(rpcErr.Message) {
+				var uid int64
+				if sc != nil {
+					uid = sc.UserID
+				}
+				r.logger.Printf("[RPC ERROR] %s (uid=%d) -> %d %s", h.name, uid, rpcErr.Code, rpcErr.Message)
+			}
+		}
+		return res, err
 	}
 	method := req.MethodName()
 	if !r.unimplSeen[method] {

@@ -1172,6 +1172,13 @@ func (s *Store) ListStarRefConnections(ctx context.Context, userID int64, pt int
 	return out, rows.Err()
 }
 
+type ExportedInvoiceRow struct {
+	Slug        string
+	UserID      int64
+	PayloadJSON json.RawMessage
+	URL         string
+}
+
 func (s *Store) SaveExportedInvoice(ctx context.Context, slug string, userID int64, payload any, url string) error {
 	b, _ := json.Marshal(payload)
 	_, err := s.pool.Exec(ctx, `
@@ -1179,6 +1186,17 @@ func (s *Store) SaveExportedInvoice(ctx context.Context, slug string, userID int
 		ON CONFLICT (slug) DO NOTHING
 	`, slug, userID, b, url)
 	return err
+}
+
+func (s *Store) GetExportedInvoice(ctx context.Context, slug string) (*ExportedInvoiceRow, error) {
+	var r ExportedInvoiceRow
+	err := s.pool.QueryRow(ctx, `
+		SELECT slug, user_id, payload_json, url FROM exported_invoices WHERE slug = $1
+	`, slug).Scan(&r.Slug, &r.UserID, &r.PayloadJSON, &r.URL)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return &r, err
 }
 
 func (s *Store) GetRealMessageStats(ctx context.Context, pt int16, pid int64, msgID int32) (views, forwards, reactions int32) {

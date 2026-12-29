@@ -646,6 +646,38 @@ func (r *Router) handleBotMessageDelivery(ctx context.Context, senderID int64, t
 		}
 	case "stickers":
 		reply = "Stickers Bot ready! Use stickers.* RPCs or send sticker packs directly."
+	case "premiumbot":
+		months := int32(12)
+		amount := int64(3599)
+		slug := "premium_12m"
+		lower := strings.ToLower(strings.TrimSpace(text))
+		switch {
+		case strings.Contains(lower, "1m") || strings.Contains(lower, "month"):
+			months, amount, slug = 1, 499, "premium_1m"
+		case strings.Contains(lower, "6m"):
+			months, amount, slug = 6, 2199, "premium_6m"
+		}
+		meta := storedMediaMeta{
+			InvoiceTitle:      fmt.Sprintf("Telegram Premium (%d months)", months),
+			InvoiceDesc:       "Subscribe to Telegram Premium with GRAM Wallet.",
+			InvoiceCurrency:   "USD",
+			InvoiceAmount:     amount,
+			InvoiceStartParam: slug,
+			InvoiceMonths:     months,
+		}
+		mediaJSON, _ := json.Marshal(meta)
+		_, recRes, ierr := r.store.SendDirectMessage(ctx, targetUser.ID, senderID, time.Now().UnixNano(), "", "invoice", mediaJSON, nil, 0,
+			func(ownerID int64, m store.MessageRow, pts int32) ([]byte, error) {
+				return tl.Marshal(&tl.UpdateNewMessage{Message: r.messageRowToTL(m), Pts: pts, PtsCount: 1})
+			})
+		if ierr == nil && recRes != nil && r.bus != nil {
+			r.bus.PublishToUser(senderID, 0, &tl.Updates{
+				Updates: []tl.UpdateClass{&tl.UpdateNewMessage{Message: r.messageRowToTL(recRes.Msg), Pts: recRes.PTS, PtsCount: 1}},
+				Users:   []tl.UserClass{r.userToTL(ctx, targetUser, senderID)},
+				Date:    int32(time.Now().Unix()),
+			})
+		}
+		return
 	}
 	if reply != "" {
 		_, recRes, err := r.store.SendDirectMessage(ctx, targetUser.ID, senderID, time.Now().UnixNano(), reply, "", nil, nil, 0,

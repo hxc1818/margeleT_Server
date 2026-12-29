@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/big"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hxc1818/margeleT_Server/internal/store"
@@ -213,7 +214,12 @@ func (r *Router) authSignIn(ctx context.Context, sc *session.SessionContext, req
 		return &tl.AuthAuthorizationSignUpRequired{}, nil
 	}
 	_ = r.store.ConsumePhoneCode(ctx, in.PhoneCodeHash)
+	if len(u.PasswordHash) > 0 {
+		setPending2FA(sc.AuthKeyID, u.ID)
+		return nil, &session.RPCError{Code: 401, Message: "SESSION_PASSWORD_NEEDED"}
+	}
 
+	setPending2FA(sc.AuthKeyID, 0)
 	if err := r.store.BindAuthKeyUser(ctx, sc.AuthKeyID, u.ID); err != nil {
 		return nil, &session.RPCError{Code: 500, Message: "BIND_AUTH_FAILED"}
 	}
@@ -244,7 +250,63 @@ func (r *Router) authResetAuthorizations(ctx context.Context, sc *session.Sessio
 	return tl.FromBool(true), nil
 }
 
+var (
+	pending2FAMu    sync.Mutex
+	pending2FAUsers = make(map[int64]int64) // authKeyID -> userID awaiting 2FA SRP
+)
+
+func setPending2FA(authKeyID, userID int64) {
+	if authKeyID == 0 {
+		return
+	}
+	pending2FAMu.Lock()
+	if userID == 0 {
+		delete(pending2FAUsers, authKeyID)
+	} else {
+		pending2FAUsers[authKeyID] = userID
+	}
+	pending2FAMu.Unlock()
+}
+
+func getPending2FA(authKeyID int64) int64 {
+	if authKeyID == 0 {
+		return 0
+	}
+	pending2FAMu.Lock()
+	uid := pending2FAUsers[authKeyID]
+	pending2FAMu.Unlock()
+	return uid
+}
+
+func (r *Router) finishQRAuthorization(ctx context.Context, sc *session.SessionContext, u *store.UserRow) (tl.Object, error) {
+	if u == nil {
+		return nil, &session.RPCError{Code: 400, Message: "USER_INVALID"}
+	}
+	_ = r.store.ConsumeLoginTokensForAuthKey(ctx, sc.AuthKeyID)
+	if len(u.PasswordHash) > 0 {
+		setPending2FA(sc.AuthKeyID, u.ID)
+		return nil, &session.RPCError{Code: 401, Message: "SESSION_PASSWORD_NEEDED"}
+	}
+	setPending2FA(sc.AuthKeyID, 0)
+	_ = r.store.BindAuthKeyUser(ctx, sc.AuthKeyID, u.ID)
+	if sc.SetUserID != nil {
+		sc.SetUserID(u.ID)
+	}
+	return &tl.AuthLoginTokenSuccess{
+		Authorization: &tl.AuthAuthorization{
+			User: r.userToTL(ctx, u, u.ID),
+		},
+	}, nil
+}
+
 func (r *Router) authExportLoginToken(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	if uid, ok, err := r.store.GetAcceptedLoginTokenForAuthKey(ctx, sc.AuthKeyID); err == nil && ok && uid > 0 {
+		u, gerr := r.store.GetUserByID(ctx, uid)
+		if gerr != nil || u == nil {
+			return nil, &session.RPCError{Code: 400, Message: "USER_INVALID"}
+		}
+		return r.finishQRAuthorization(ctx, sc, u)
+	}
 	tok := make([]byte, 32)
 	_, _ = rand.Read(tok)
 	exp := time.Now().UTC().Add(2 * time.Minute)
@@ -267,12 +329,54 @@ func (r *Router) authAcceptLoginToken(ctx context.Context, sc *session.SessionCo
 	if err != nil || targetAuthKeyID == 0 {
 		return nil, &session.RPCError{Code: 400, Message: "AUTH_TOKEN_INVALID"}
 	}
-	_ = r.store.BindAuthKeyUser(ctx, targetAuthKeyID, uid)
+	u, _ := r.store.GetUserByID(ctx, uid)
+	pwPending := u != nil && len(u.PasswordHash) > 0
+	if pwPending {
+		setPending2FA(targetAuthKeyID, uid)
+	} else {
+		_ = r.store.BindAuthKeyUser(ctx, targetAuthKeyID, uid)
+	}
+
+	now := int32(time.Now().Unix())
+	devModel := "QR Login"
+	sysVer := "Unknown"
+	appVer := "1.0"
+	dateCreated := now
+	dateActive := now
+	if ak, aerr := r.store.GetAuthKey(ctx, targetAuthKeyID); aerr == nil && ak != nil {
+		if strings.TrimSpace(ak.DeviceModel) != "" {
+			devModel = ak.DeviceModel
+		}
+		if strings.TrimSpace(ak.SystemVersion) != "" {
+			sysVer = ak.SystemVersion
+		}
+		if strings.TrimSpace(ak.AppVersion) != "" {
+			appVer = ak.AppVersion
+		}
+	}
+
+	if r.bus != nil {
+		r.bus.PublishToAuthKey(targetAuthKeyID, &tl.Updates{
+			Updates: []tl.UpdateClass{&tl.UpdateLoginToken{}},
+			Date:    now,
+		})
+	}
 	return &tl.Authorization{
-		Current:     false,
-		OfficialApp: true,
-		Hash:        targetAuthKeyID,
-		DeviceModel: "QR Login",
+		Current:         false,
+		OfficialApp:     true,
+		PasswordPending: pwPending,
+		Hash:            targetAuthKeyID,
+		DeviceModel:     devModel,
+		Platform:        sysVer,
+		SystemVersion:   sysVer,
+		ApiId:           2040,
+		AppName:         "margeleT",
+		AppVersion:      appVer,
+		DateCreated:     dateCreated,
+		DateActive:      dateActive,
+		Ip:              "127.0.0.1",
+		Country:         "Local",
+		Region:          "Local",
 	}, nil
 }
 
@@ -286,27 +390,35 @@ func (r *Router) authImportLoginToken(ctx context.Context, sc *session.SessionCo
 	if err != nil || u == nil {
 		return nil, &session.RPCError{Code: 400, Message: "USER_INVALID"}
 	}
-	_ = r.store.BindAuthKeyUser(ctx, sc.AuthKeyID, uid)
-	if sc.SetUserID != nil {
-		sc.SetUserID(uid)
-	}
-	return &tl.AuthLoginTokenSuccess{
-		Authorization: &tl.AuthAuthorization{
-			User: r.userToTL(ctx, u, u.ID),
-		},
-	}, nil
+	return r.finishQRAuthorization(ctx, sc, u)
 }
 
 func (r *Router) authCheckPassword(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
-	uid, err := requireAuth(sc)
-	if err != nil {
-		return nil, err
+	var uid int64
+	if sc != nil {
+		uid = sc.UserID
+		if uid == 0 {
+			uid = getPending2FA(sc.AuthKeyID)
+		}
+	}
+	if uid == 0 {
+		return nil, &session.RPCError{Code: 401, Message: "AUTH_KEY_UNREGISTERED"}
 	}
 	u, err := r.store.GetUserByID(ctx, uid)
 	if err != nil || u == nil {
 		return nil, &session.RPCError{Code: 400, Message: "USER_INVALID"}
 	}
-	_ = req
+	in := req.(*tl.AuthCheckPasswordRequest)
+	if len(u.PasswordHash) > 0 {
+		if perr := verifySRPChallenge(in.Password, uid); perr != nil {
+			return nil, perr
+		}
+	}
+	setPending2FA(sc.AuthKeyID, 0)
+	_ = r.store.BindAuthKeyUser(ctx, sc.AuthKeyID, u.ID)
+	if sc.SetUserID != nil {
+		sc.SetUserID(u.ID)
+	}
 	return &tl.AuthAuthorization{
 		User: r.userToTL(ctx, u, u.ID),
 	}, nil

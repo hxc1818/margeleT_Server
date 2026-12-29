@@ -37,16 +37,18 @@ func (r *Router) updatesGetDifference(ctx context.Context, sc *session.SessionCo
 	if err != nil {
 		return nil, err
 	}
-	var pts int32
+	var pts, qts int32
 	limit := 100
 	switch in := req.(type) {
 	case *tl.UpdatesGetDifferenceRequest:
 		pts = in.Pts
+		qts = in.Qts
 		if in.PtsLimit != nil && *in.PtsLimit > 0 {
 			limit = int(*in.PtsLimit)
 		}
 	case *tl.LegacyUpdatesGetDifferenceRequest:
 		pts = in.Pts
+		qts = in.Qts
 		if in.PtsTotalLimit != nil && *in.PtsTotalLimit > 0 {
 			limit = int(*in.PtsTotalLimit)
 		}
@@ -60,12 +62,14 @@ func (r *Router) updatesGetDifference(ctx context.Context, sc *session.SessionCo
 	if err != nil {
 		return nil, &session.RPCError{Code: 500, Message: "INTERNAL_ERROR"}
 	}
+	rawQTS, lastQTS, _ := r.store.GetSecretQTSDifference(ctx, uid, qts, limit)
 	now := int32(time.Now().Unix())
-	if len(rawUpdates) == 0 {
+	if len(rawUpdates) == 0 && len(rawQTS) == 0 {
 		return &tl.UpdatesDifferenceEmpty{Date: now, Seq: u.Seq}, nil
 	}
 
 	var newMessages []tl.MessageClass
+	var newEncryptedMessages []tl.EncryptedMessageClass
 	var otherUpdates []tl.UpdateClass
 	userSet := map[int64]bool{uid: true}
 	chatSet := map[int64]bool{}
@@ -93,6 +97,26 @@ func (r *Router) updatesGetDifference(ctx context.Context, sc *session.SessionCo
 		}
 	}
 
+	for _, b := range rawQTS {
+		obj, err := tl.Unmarshal(b)
+		if err != nil {
+			continue
+		}
+		switch upd := obj.(type) {
+		case *tl.UpdateNewEncryptedMessage:
+			if upd.Message != nil {
+				newEncryptedMessages = append(newEncryptedMessages, upd.Message)
+			}
+		case tl.UpdateClass:
+			otherUpdates = append(otherUpdates, upd)
+		}
+	}
+
+	stateQTS := u.QTS
+	if len(rawQTS) > 0 && lastQTS > qts {
+		stateQTS = lastQTS
+	}
+
 	userIDs := make([]int64, 0, len(userSet))
 	for id := range userSet {
 		userIDs = append(userIDs, id)
@@ -116,13 +140,14 @@ func (r *Router) updatesGetDifference(ctx context.Context, sc *session.SessionCo
 	}
 
 	return &tl.UpdatesDifference{
-		NewMessages:  newMessages,
-		OtherUpdates: otherUpdates,
-		Chats:        chats,
-		Users:        users,
+		NewMessages:          newMessages,
+		NewEncryptedMessages: newEncryptedMessages,
+		OtherUpdates:         otherUpdates,
+		Chats:                chats,
+		Users:                users,
 		State: &tl.UpdatesState{
 			Pts:  lastPTS,
-			Qts:  u.QTS,
+			Qts:  stateQTS,
 			Date: now,
 			Seq:  u.Seq,
 		},
