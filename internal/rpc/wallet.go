@@ -2,9 +2,14 @@ package rpc
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -33,7 +38,7 @@ func (r *Router) registerWallet() {
 	r.register(&tl.WalletGetNftsRequest{}, r.walletGetNfts)
 	r.register(&tl.WalletTonConnectCreateSessionRequest{}, r.walletTonConnectCreateSession)
 	r.register(&tl.WalletTonConnectRegisterKeyRequest{}, r.walletTonConnectRegisterKey)
-	r.register(&tl.WalletTonConnectSubmitConnectResultRequest{}, r.walletBoolOK)
+	r.register(&tl.WalletTonConnectSubmitConnectResultRequest{}, r.walletTonConnectSubmitConnectResult)
 	r.register(&tl.WalletTonConnectGetPendingRequest{}, r.walletTonConnectGetPending)
 	r.register(&tl.WalletTonConnectClaimRequestRequest{}, r.walletBoolOK)
 	r.register(&tl.WalletTonConnectSubmitResponseRequest{}, r.walletBoolOK)
@@ -148,7 +153,37 @@ func (r *Router) walletGetUserAddresses(ctx context.Context, sc *session.Session
 	}, nil
 }
 
-func (r *Router) walletGetTransactions(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+func (r *Router) httpBaseURL() string {
+	host := strings.TrimSpace(r.cfg.AdvertiseHost)
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	port := "8080"
+	if idx := strings.LastIndex(r.cfg.BootstrapAddr, ":"); idx >= 0 && idx+1 < len(r.cfg.BootstrapAddr) {
+		port = r.cfg.BootstrapAddr[idx+1:]
+	}
+	return fmt.Sprintf("http://%s:%s", host, port)
+}
+
+func abs64(v int64) int64 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func walletErrToRPC(err error) error {
+	switch {
+	case errors.Is(err, store.ErrInsufficientFunds):
+		return &session.RPCError{Code: 400, Message: "BALANCE_TOO_LOW"}
+	case errors.Is(err, store.ErrInvalidAmount):
+		return &session.RPCError{Code: 400, Message: "AMOUNT_INVALID"}
+	default:
+		return &session.RPCError{Code: 500, Message: "WALLET_ERROR"}
+	}
+}
+
+func (r *Router) walletGetTransactions(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
 	uid, err := requireAuth(sc)
 	if err != nil {
 		return nil, err
@@ -158,19 +193,72 @@ func (r *Router) walletGetTransactions(ctx context.Context, sc *session.SessionC
 	if w != nil {
 		bal = w.BalanceNano
 	}
-	rows, _ := r.store.ListWalletTransactions(ctx, uid, 50)
+
+	var rows []store.WalletTxRow
+	switch in := req.(type) {
+	case *tl.WalletGetTransactionsByIDsRequest:
+		rows, _ = r.store.ListWalletTransactionsByIDs(ctx, uid, in.Id)
+	case *tl.WalletGetTransactionsByMsgHashRequest:
+		rows, _ = r.store.ListWalletTransactionsByMsgHash(ctx, in.MsgHash)
+	case *tl.WalletGetTransactionsRequest:
+		limit := int(in.Limit)
+		if limit <= 0 {
+			limit = 50
+		}
+		rows, _ = r.store.ListWalletTransactionsFiltered(ctx, uid, in.Inbound, in.Outbound, limit)
+	default:
+		rows, _ = r.store.ListWalletTransactions(ctx, uid, 50)
+	}
+
 	txs := make([]tl.WalletTransactionClass, 0, len(rows))
+	var users []tl.UserClass
+	seenUsers := make(map[int64]bool)
 	for _, row := range rows {
+		incoming := row.Incoming || row.AmountNano > 0
+		peerUID := row.ToUserID
+		peerAddr := row.ToAddress
+		if incoming {
+			peerUID = row.FromUserID
+			peerAddr = row.FromAddress
+		}
+		if peerAddr == "" {
+			peerAddr = row.ToAddress
+		}
+		var peer tl.WalletTransactionPeerClass
+		if peerUID != 0 {
+			peer = &tl.WalletTransactionPeerUser{UserId: peerUID, Address: peerAddr}
+			if !seenUsers[peerUID] {
+				seenUsers[peerUID] = true
+				if u, err := r.store.GetUserByID(ctx, peerUID); err == nil && u != nil {
+					users = append(users, r.userToTL(ctx, u, uid))
+				}
+			}
+		} else if peerAddr != "" {
+			peer = &tl.WalletTransactionPeerAddress{Address: peerAddr}
+		}
+		var comment *string
+		if row.Comment != "" {
+			comment = tl.Ptr(row.Comment)
+		}
+		var txHash *string
+		if row.MsgHash != "" {
+			txHash = tl.Ptr(row.MsgHash)
+		}
 		txs = append(txs, &tl.WalletTransaction{
-			Id:     row.ID,
-			Amount: row.AmountNano,
-			Fee:    5000000,
-			Date:   int32(row.Date.Unix()),
+			Incoming: incoming,
+			Id:       row.ID,
+			Amount:   abs64(row.AmountNano),
+			Fee:      row.FeeNano,
+			Date:     int32(row.Date.Unix()),
+			Peer:     peer,
+			Comment:  comment,
+			TxHash:   txHash,
 		})
 	}
 	return &tl.WalletTransactions{
 		Balance:      bal,
 		Transactions: txs,
+		Users:        users,
 	}, nil
 }
 
@@ -237,17 +325,28 @@ func (r *Router) walletSendTransfer(ctx context.Context, sc *session.SessionCont
 	}
 	in := req.(*tl.WalletSendTransferRequest)
 	targetID, _ := resolveInputUserID(sc, in.UserId)
-	if targetID == 0 {
-		targetID = uid
+
+	destUQ, amount, msgHash, parsed := store.ParseTONTransferBOC(in.DataNormal)
+	if !parsed && len(in.DataNormal) == 8 {
+		amount = int64(binary.BigEndian.Uint64(in.DataNormal))
 	}
-	amount := int64(1000000000)
-	if len(in.DataNormal) == 8 {
-		v := int64(binary.BigEndian.Uint64(in.DataNormal))
-		if v > 0 {
-			amount = v
-		}
+	if amount <= 0 {
+		return nil, &session.RPCError{Code: 400, Message: "AMOUNT_INVALID"}
 	}
-	_, _ = r.store.TransferWalletFunds(ctx, uid, targetID, amount, "transfer")
+
+	const defaultFee int64 = 5000000
+	var txErr error
+	switch {
+	case targetID != 0:
+		_, txErr = r.store.TransferWalletFunds(ctx, uid, targetID, amount, defaultFee, "transfer", msgHash)
+	case destUQ != "":
+		_, txErr = r.store.TransferWalletByAddress(ctx, uid, destUQ, amount, defaultFee, "transfer", msgHash)
+	default:
+		return nil, &session.RPCError{Code: 400, Message: "PEER_ID_INVALID"}
+	}
+	if txErr != nil {
+		return nil, walletErrToRPC(txErr)
+	}
 	return &tl.Updates{Date: int32(time.Now().Unix())}, nil
 }
 
@@ -255,7 +354,7 @@ func (r *Router) walletGetExistingBalance(_ context.Context, sc *session.Session
 	if _, err := requireAuth(sc); err != nil {
 		return nil, err
 	}
-	return &tl.WalletExistingBalance{HasBalance: true, Url: "http://127.0.0.1:8080/wallet"}, nil
+	return &tl.WalletExistingBalance{HasBalance: true, Url: r.httpBaseURL() + "/wallet"}, nil
 }
 
 func (r *Router) walletGetNfts(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
@@ -282,6 +381,20 @@ func (r *Router) walletTonConnectCreateSession(ctx context.Context, sc *session.
 		Nonce:        nonce,
 		Date:         int32(time.Now().Unix()),
 	}, nil
+}
+
+func (r *Router) walletTonConnectSubmitConnectResult(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	if in, ok := req.(*tl.WalletTonConnectSubmitConnectResultRequest); ok {
+		if in.Error {
+			_ = r.store.CloseTonConnectSession(ctx, in.SessionId)
+		} else if len(in.ChallengeAnswer) > 0 {
+			_ = r.store.UpdateTonConnectClientID(ctx, in.SessionId, fmt.Sprintf("%x", in.ChallengeAnswer))
+		}
+	}
+	return tl.FromBool(true), nil
 }
 
 func (r *Router) walletTonConnectRegisterKey(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
@@ -313,13 +426,7 @@ func (r *Router) walletTonConnectGetPending(ctx context.Context, sc *session.Ses
 			}, nil
 		}
 	}
-	return &tl.WalletTonConnectPending{
-		Session: &tl.TonConnectSession{
-			Id:    1,
-			Nonce: []byte("nonce"),
-			Date:  int32(time.Now().Unix()),
-		},
-	}, nil
+	return &tl.WalletTonConnectPending{}, nil
 }
 
 func (r *Router) walletTonConnectNextEventId(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -365,13 +472,17 @@ func (r *Router) walletTonConnectGetSessions(ctx context.Context, sc *session.Se
 	return &tl.WalletTonConnectSessions{Sessions: out}, nil
 }
 
-func (r *Router) walletSetCardStickers(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+func (r *Router) walletSetCardStickers(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
 	uid, err := requireAuth(sc)
 	if err != nil {
 		return nil, err
 	}
+	if in, ok := req.(*tl.WalletSetCardStickersRequest); ok {
+		b, _ := json.Marshal(in.Stickers)
+		_ = r.store.SetWalletCardStickers(ctx, uid, b)
+	}
 	w, _ := r.store.EnsureWallet(ctx, uid)
-	addr := "UQ_local"
+	addr := store.FormatTONAddress(uid)
 	var bal int64
 	if w != nil {
 		addr = w.Address
@@ -407,15 +518,16 @@ func (r *Router) walletStake(ctx context.Context, sc *session.SessionContext, re
 		}
 	}
 	if amt <= 0 {
-		amt = 1000000000
+		return nil, &session.RPCError{Code: 400, Message: "AMOUNT_INVALID"}
 	}
-	_, _, _ = r.store.UpdateWalletStake(ctx, uid, amt)
-	w, _ := r.store.EnsureWallet(ctx, uid)
-	dest := "UQ_pool"
-	if w != nil {
-		dest = w.Address
+	if _, _, err := r.store.UpdateWalletStake(ctx, uid, amt); err != nil {
+		return nil, walletErrToRPC(err)
 	}
-	return &tl.WalletStakingPrepared{Destination: dest, Value: amt, Body: []byte{}}, nil
+	return &tl.WalletStakingPrepared{
+		Destination: store.FormatTONAddressBounceable("margelet-staking-pool"),
+		Value:       amt,
+		Body:        []byte{},
+	}, nil
 }
 
 func (r *Router) walletUnstake(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -429,15 +541,65 @@ func (r *Router) walletUnstake(ctx context.Context, sc *session.SessionContext, 
 		staked, _, _ := r.store.UpdateWalletStake(ctx, uid, 0)
 		amt = staked
 	}
-	if amt > 0 {
-		_, _, _ = r.store.UpdateWalletStake(ctx, uid, -amt)
+	if amt <= 0 {
+		return nil, &session.RPCError{Code: 400, Message: "AMOUNT_INVALID"}
 	}
-	w, _ := r.store.EnsureWallet(ctx, uid)
-	dest := "UQ_pool"
-	if w != nil {
-		dest = w.Address
+	if _, _, err := r.store.UpdateWalletStake(ctx, uid, -amt); err != nil {
+		return nil, walletErrToRPC(err)
 	}
-	return &tl.WalletStakingPrepared{Destination: dest, Value: amt, Body: []byte{}}, nil
+	return &tl.WalletStakingPrepared{
+		Destination: store.FormatTONAddressBounceable("margelet-staking-pool"),
+		Value:       amt,
+		Body:        []byte{},
+	}, nil
+}
+
+func extractToncenterAddresses(q url.Values, body map[string]any) []string {
+	var raw []string
+	for _, key := range []string{"address", "account"} {
+		for _, v := range q[key] {
+			for _, part := range strings.Split(v, ",") {
+				if p := strings.TrimSpace(part); p != "" {
+					raw = append(raw, p)
+				}
+			}
+		}
+	}
+	if body != nil {
+		if v, ok := body["address"].(string); ok && strings.TrimSpace(v) != "" {
+			raw = append(raw, strings.TrimSpace(v))
+		}
+		if arr, ok := body["addresses"].([]any); ok {
+			for _, item := range arr {
+				if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+					raw = append(raw, strings.TrimSpace(s))
+				}
+			}
+		}
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, a := range raw {
+		if !seen[a] {
+			seen[a] = true
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func addToAddressBook(book map[string]any, uqAddr string) {
+	if uqAddr == "" {
+		return
+	}
+	raw, uq, ok := store.NormalizeTONAddress(uqAddr)
+	if !ok {
+		book[uqAddr] = map[string]any{"user_friendly": uqAddr}
+		return
+	}
+	entry := map[string]any{"user_friendly": uq}
+	book[raw] = entry
+	book[uq] = entry
 }
 
 func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -447,12 +609,61 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 	}
 	in := req.(*tl.ToncenterPerformApiRequestRequest)
 	ep := strings.ToLower(strings.TrimSpace(in.Endpoint))
-	w, _ := r.store.EnsureWallet(ctx, uid)
+	qStr := ""
+	if in.Query != nil {
+		qStr = strings.TrimPrefix(*in.Query, "?")
+	}
+	q, _ := url.ParseQuery(qStr)
+
+	var payloadMap map[string]any
+	if in.Payload != nil && strings.TrimSpace(*in.Payload) != "" {
+		_ = json.Unmarshal([]byte(*in.Payload), &payloadMap)
+	}
+
+	callerW, _ := r.store.EnsureWallet(ctx, uid)
+	reqAddrs := extractToncenterAddresses(q, payloadMap)
+
+	// Resolve queried wallet states independently from caller's own wallet.
+	var resolvedWallets []*store.WalletRow
+	if len(reqAddrs) == 0 {
+		if callerW != nil {
+			resolvedWallets = []*store.WalletRow{callerW}
+		}
+	} else {
+		for _, a := range reqAddrs {
+			if w, err := r.store.GetWalletByAddress(ctx, a); err == nil && w != nil {
+				resolvedWallets = append(resolvedWallets, w)
+			} else {
+				_, uq, ok := store.NormalizeTONAddress(a)
+				disp := a
+				if ok && uq != "" {
+					disp = uq
+				}
+				resolvedWallets = append(resolvedWallets, &store.WalletRow{
+					UserID:      0,
+					Address:     disp,
+					BalanceNano: 0,
+					Seqno:       0,
+				})
+			}
+		}
+	}
+
+	primaryW := callerW
+	if len(resolvedWallets) > 0 {
+		primaryW = resolvedWallets[0]
+	}
 	addr := ""
 	bal := int64(0)
-	if w != nil {
-		addr = w.Address
-		bal = w.BalanceNano
+	seqno := int32(0)
+	status := "uninit"
+	if primaryW != nil {
+		addr = primaryW.Address
+		bal = primaryW.BalanceNano
+		seqno = primaryW.Seqno
+		if primaryW.UserID != 0 {
+			status = "active"
+		}
 	}
 	balStr := strconv.FormatInt(bal, 10)
 	now := time.Now().Unix()
@@ -460,59 +671,116 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 	var resp any
 	switch {
 	case strings.Contains(ep, "walletstates"):
-		resp = map[string]any{
-			"wallets": []map[string]any{{
-				"address":           addr,
-				"balance":           balStr,
-				"status":            "active",
-				"wallet_type":       "wallet v4 r2",
-				"seqno":             1,
-				"wallet_id":         698983191,
+		ws := make([]map[string]any, 0, len(resolvedWallets))
+		book := map[string]any{}
+		for _, rw := range resolvedWallets {
+			st := "uninit"
+			if rw.UserID != 0 {
+				st = "active"
+			}
+			addToAddressBook(book, rw.Address)
+			ws = append(ws, map[string]any{
+				"address":             rw.Address,
+				"balance":             strconv.FormatInt(rw.BalanceNano, 10),
+				"status":              st,
+				"wallet_type":         "wallet v4 r2",
+				"seqno":               rw.Seqno,
+				"wallet_id":           698983191,
 				"last_transaction_lt": strconv.FormatInt(now, 10),
-			}},
+			})
 		}
+		resp = map[string]any{"wallets": ws, "address_book": book}
 	case strings.Contains(ep, "accountstates"):
-		resp = map[string]any{
-			"accounts": []map[string]any{{
-				"address":             addr,
+		accts := make([]map[string]any, 0, len(resolvedWallets))
+		book := map[string]any{}
+		for _, rw := range resolvedWallets {
+			st := "uninit"
+			if rw.UserID != 0 {
+				st = "active"
+			}
+			addToAddressBook(book, rw.Address)
+			accts = append(accts, map[string]any{
+				"address":             rw.Address,
 				"account_state_hash":  "0000000000000000000000000000000000000000000000000000000000000000",
-				"balance":             balStr,
-				"status":              "active",
+				"balance":             strconv.FormatInt(rw.BalanceNano, 10),
+				"status":              st,
 				"last_transaction_lt": strconv.FormatInt(now, 10),
-			}},
+			})
 		}
+		resp = map[string]any{"accounts": accts, "address_book": book}
 	case strings.Contains(ep, "walletinformation"):
 		resp = map[string]any{
 			"ok": true,
 			"result": map[string]any{
-				"wallet":              true,
+				"wallet":              primaryW != nil && primaryW.UserID != 0,
 				"balance":             balStr,
-				"account_state":       "active",
+				"account_state":       status,
 				"wallet_type":         "wallet v4 r2",
-				"seqno":               1,
+				"seqno":               seqno,
 				"wallet_id":           698983191,
 				"last_transaction_id": map[string]any{"lt": strconv.FormatInt(now, 10), "hash": "0000000000000000000000000000000000000000000000000000000000000000"},
 			},
 		}
 	case strings.Contains(ep, "transactions"):
-		rows, _ := r.store.ListWalletTransactions(ctx, uid, 50)
+		var rows []store.WalletTxRow
+		if h := strings.TrimSpace(q.Get("hash")); h != "" {
+			rows, _ = r.store.ListWalletTransactionsByMsgHash(ctx, []string{h})
+		} else if primaryW != nil && primaryW.UserID != 0 {
+			limit := 50
+			if l, err := strconv.Atoi(q.Get("limit")); err == nil && l > 0 && l <= 100 {
+				limit = l
+			}
+			rows, _ = r.store.ListWalletTransactions(ctx, primaryW.UserID, limit)
+		}
+		book := map[string]any{}
 		txs := make([]map[string]any, 0, len(rows))
 		for _, row := range rows {
+			fromAddr := row.FromAddress
+			if fromAddr == "" {
+				fromAddr = addr
+			}
+			toAddr := row.ToAddress
+			if toAddr == "" {
+				toAddr = addr
+			}
+			addToAddressBook(book, fromAddr)
+			addToAddressBook(book, toAddr)
+			msgHash := row.MsgHash
+			if len(msgHash) != 64 {
+				sum := sha256.Sum256([]byte(row.ID))
+				msgHash = hex.EncodeToString(sum[:])
+			}
+			ltStr := strconv.FormatInt(row.LT, 10)
+			if row.LT == 0 {
+				ltStr = strconv.FormatInt(row.Date.Unix(), 10)
+			}
+			valStr := strconv.FormatInt(abs64(row.AmountNano), 10)
+			msgObj := map[string]any{
+				"hash":        msgHash,
+				"value":       valStr,
+				"source":      fromAddr,
+				"destination": toAddr,
+			}
+			var inMsg any
+			outMsgs := []any{}
+			if row.Incoming || row.AmountNano > 0 {
+				inMsg = msgObj
+			} else {
+				inMsg = map[string]any{"hash": msgHash, "value": "0", "source": "", "destination": addr}
+				outMsgs = append(outMsgs, msgObj)
+			}
 			txs = append(txs, map[string]any{
-				"account":    addr,
-				"hash":       fmt.Sprintf("%064x", row.ID),
-				"lt":         strconv.FormatInt(row.Date.Unix(), 10),
-				"now":        row.Date.Unix(),
-				"total_fees": "5000000",
-				"in_msg": map[string]any{
-					"value":       strconv.FormatInt(row.AmountNano, 10),
-					"source":      addr,
-					"destination": addr,
-				},
-				"out_msgs": []any{},
+				"account":     addr,
+				"hash":        msgHash,
+				"lt":          ltStr,
+				"now":         row.Date.Unix(),
+				"total_fees":  strconv.FormatInt(row.FeeNano, 10),
+				"description": map[string]any{"aborted": false, "destroyed": false},
+				"in_msg":      inMsg,
+				"out_msgs":    outMsgs,
 			})
 		}
-		resp = map[string]any{"transactions": txs, "address_book": map[string]any{}}
+		resp = map[string]any{"transactions": txs, "address_book": book}
 	case strings.Contains(ep, "estimatefee"):
 		srcFees := map[string]any{
 			"in_fwd_fee":  100000,
@@ -532,13 +800,14 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 			},
 		}
 	case strings.Contains(ep, "rungetmethod"):
+		seqHex := fmt.Sprintf("0x%x", seqno)
 		resp = map[string]any{
 			"ok":        true,
 			"exit_code": 0,
-			"stack":     []any{[]any{"num", "0x1"}},
+			"stack":     []any{[]any{"num", seqHex}},
 			"result": map[string]any{
 				"exit_code": 0,
-				"stack":     []any{[]any{"num", "0x1"}},
+				"stack":     []any{[]any{"num", seqHex}},
 			},
 		}
 	case strings.Contains(ep, "nft/items"):
@@ -563,12 +832,37 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 			"init":       blk,
 			"sync_utime": now,
 		}
-	case strings.Contains(ep, "message"):
-		resp = map[string]any{"message_hash": randomHex(32), "message_hash_norm": randomHex(32)}
+	case strings.Contains(ep, "message") || strings.Contains(ep, "sendboc"):
+		var bocBytes []byte
+		if bocStr, ok := payloadMap["boc"].(string); ok && strings.TrimSpace(bocStr) != "" {
+			if b, berr := base64.StdEncoding.DecodeString(strings.TrimSpace(bocStr)); berr == nil {
+				bocBytes = b
+			}
+		}
+		var hashHex string
+		var hashB64 string
+		if len(bocBytes) > 0 {
+			sum := sha256.Sum256(bocBytes)
+			hashHex = hex.EncodeToString(sum[:])
+			hashB64 = base64.StdEncoding.EncodeToString(sum[:])
+			if destUQ, amt, mh, ok := store.ParseTONTransferBOC(bocBytes); ok && destUQ != "" && amt > 0 {
+				if _, txErr := r.store.TransferWalletByAddress(ctx, uid, destUQ, amt, 5000000, "toncenter", mh); txErr != nil {
+					return nil, walletErrToRPC(txErr)
+				}
+			}
+		} else {
+			hashHex = randomHex(32)
+			rawH, _ := hex.DecodeString(hashHex)
+			hashB64 = base64.StdEncoding.EncodeToString(rawH)
+		}
+		resp = map[string]any{
+			"message_hash":      hashB64,
+			"message_hash_norm": hashHex,
+		}
 	default:
 		resp = map[string]any{
 			"ok":      true,
-			"result":  map[string]any{"balance": balStr, "address": addr, "status": "active"},
+			"result":  map[string]any{"balance": balStr, "address": addr, "status": status},
 			"balance": balStr,
 			"address": addr,
 		}
@@ -581,17 +875,9 @@ func (r *Router) toncenterGetStreamingUrl(_ context.Context, sc *session.Session
 	if _, err := requireAuth(sc); err != nil {
 		return nil, err
 	}
-	host := r.cfg.AdvertiseHost
-	if host == "" {
-		host = "127.0.0.1"
-	}
-	addr := r.cfg.BootstrapAddr
-	port := "8080"
-	if idx := strings.LastIndex(addr, ":"); idx >= 0 && idx+1 < len(addr) {
-		port = addr[idx+1:]
-	}
+	wsURL := strings.Replace(r.httpBaseURL(), "http://", "ws://", 1) + "/toncenter/ws"
 	return &tl.ToncenterStreamingUrl{
-		Url:     fmt.Sprintf("ws://%s:%s/toncenter/ws", host, port),
+		Url:     wsURL,
 		Expires: int32(time.Now().Unix()) + 3600,
 	}, nil
 }

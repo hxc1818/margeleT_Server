@@ -2,10 +2,13 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -639,54 +642,124 @@ func (s *Store) ListPinnedSavedDialogs(ctx context.Context, userID int64) ([]Sav
 // --- Star Gifts Lifecycle & Premium Boosts ---
 
 type UserStarGiftRow struct {
-	ID          int64
-	GiftID      int64
-	FromUserID  int64
-	ToUserID    int64
-	Message     string
-	Saved       bool
-	Converted   bool
-	Date        time.Time
-	GiftTitle   string
-	GiftStars   int64
-	Slug        string
-	ResellStars int64
-	Upgraded    bool
+	ID           int64
+	GiftID       int64
+	FromUserID   int64
+	ToUserID     int64
+	Message      string
+	Saved        bool
+	Converted    bool
+	Deleted      bool
+	HideName     bool
+	PinnedToTop  bool
+	Date         time.Time
+	GiftTitle    string
+	GiftStars    int64
+	StickerDocID int64
+	Slug         string
+	Num          int32
+	ResellStars  int64
+	Upgraded     bool
+	Listed       bool
 }
 
-func (s *Store) SendStarGift(ctx context.Context, fromUID, toUID, giftID int64, msg string) (*UserStarGiftRow, error) {
-	var title string
-	var stars int64 = 50
-	_ = s.pool.QueryRow(ctx, `SELECT title, stars FROM star_gifts WHERE id = $1`, giftID).Scan(&title, &stars)
-	if title == "" {
-		title = "Star Gift"
+func (s *Store) SendStarGift(ctx context.Context, fromUID, toUID, giftID int64, msg string, hideName bool) (*UserStarGiftRow, error) {
+	s.ensureStarGiftsSeeded(ctx)
+	if _, _, err := s.EnsureStarsAccount(ctx, fromUID); err != nil {
+		return nil, err
 	}
-	_, _, _ = s.AddStarsTransaction(ctx, fromUID, PeerTypeUser, toUID, -stars, "Gift: "+title, msg)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	var title string
+	var stars int64
+	var limited bool
+	var remains int32
+	var docID int64
+	err = tx.QueryRow(ctx, `
+		SELECT title, stars, limited, remains, sticker_doc_id FROM star_gifts WHERE id = $1 FOR UPDATE
+	`, giftID).Scan(&title, &stars, &limited, &remains, &docID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrGiftNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if limited {
+		if remains <= 0 {
+			return nil, ErrGiftSoldOut
+		}
+		if _, err := tx.Exec(ctx, `UPDATE star_gifts SET remains = remains - 1 WHERE id = $1`, giftID); err != nil {
+			return nil, err
+		}
+	}
+
+	var newBal int64
+	err = tx.QueryRow(ctx, `
+		UPDATE stars_accounts SET balance = balance - $2, updated_at = NOW()
+		WHERE user_id = $1 AND balance >= $2 RETURNING balance
+	`, fromUID, stars).Scan(&newBal)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrInsufficientFunds
+	}
+	if err != nil {
+		return nil, err
+	}
+	stxID := "stx_" + randHexStr(8)
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO stars_transactions (id, user_id, peer_type, peer_id, amount, title, description)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+	`, stxID, fromUID, PeerTypeUser, toUID, -stars, "Gift: "+title, msg); err != nil {
+		return nil, err
+	}
+
 	var id int64
 	var dt time.Time
-	err := s.pool.QueryRow(ctx, `
-		INSERT INTO user_star_gifts (gift_id, from_user_id, to_user_id, message, saved, converted)
-		VALUES ($1, $2, $3, $4, FALSE, FALSE) RETURNING id, date
-	`, giftID, fromUID, toUID, msg).Scan(&id, &dt)
+	err = tx.QueryRow(ctx, `
+		INSERT INTO user_star_gifts (gift_id, from_user_id, to_user_id, message, saved, converted, deleted, hide_name)
+		VALUES ($1, $2, $3, $4, FALSE, FALSE, FALSE, $5) RETURNING id, date
+	`, giftID, fromUID, toUID, msg, hideName).Scan(&id, &dt)
 	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	return &UserStarGiftRow{
 		ID: id, GiftID: giftID, FromUserID: fromUID, ToUserID: toUID,
-		Message: msg, Saved: false, Date: dt, GiftTitle: title, GiftStars: stars,
+		Message: msg, Saved: false, HideName: hideName, Date: dt,
+		GiftTitle: title, GiftStars: stars, StickerDocID: docID, Num: 1,
 	}, nil
 }
 
+const userStarGiftSelect = `
+	SELECT u.id, u.gift_id, u.from_user_id, u.to_user_id, u.message, u.saved, u.converted, u.deleted,
+	       u.hide_name, u.pinned_to_top, u.date,
+	       COALESCE(g.title, 'Star Gift'), COALESCE(g.stars, 50), COALESCE(g.sticker_doc_id, 0),
+	       COALESCE(r.slug, ''), COALESCE(r.num, 1), COALESCE(r.resell_stars, 0),
+	       COALESCE(r.upgraded, FALSE), COALESCE(r.listed, FALSE)
+	FROM user_star_gifts u
+	LEFT JOIN star_gifts g ON g.id = u.gift_id
+	LEFT JOIN star_gift_resale r ON r.user_gift_id = u.id`
+
+func scanUserStarGift(row pgx.Row) (UserStarGiftRow, error) {
+	var r UserStarGiftRow
+	err := row.Scan(
+		&r.ID, &r.GiftID, &r.FromUserID, &r.ToUserID, &r.Message, &r.Saved, &r.Converted, &r.Deleted,
+		&r.HideName, &r.PinnedToTop, &r.Date,
+		&r.GiftTitle, &r.GiftStars, &r.StickerDocID,
+		&r.Slug, &r.Num, &r.ResellStars, &r.Upgraded, &r.Listed,
+	)
+	return r, err
+}
+
 func (s *Store) ListUserStarGifts(ctx context.Context, ownerID int64) ([]UserStarGiftRow, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT u.id, u.gift_id, u.from_user_id, u.to_user_id, u.message, u.saved, u.converted, u.date,
-		       COALESCE(g.title, 'Star Gift'), COALESCE(g.stars, 50),
-		       COALESCE(r.slug, ''), COALESCE(r.resell_stars, 0), COALESCE(r.upgraded, FALSE)
-		FROM user_star_gifts u
-		LEFT JOIN star_gifts g ON g.id = u.gift_id
-		LEFT JOIN star_gift_resale r ON r.user_gift_id = u.id
-		WHERE u.to_user_id = $1 AND NOT u.converted
-		ORDER BY u.id DESC LIMIT 100
+	rows, err := s.pool.Query(ctx, userStarGiftSelect+`
+		WHERE u.to_user_id = $1 AND NOT u.converted AND NOT u.deleted
+		ORDER BY u.pinned_to_top DESC, u.id DESC LIMIT 100
 	`, ownerID)
 	if err != nil {
 		return nil, err
@@ -694,8 +767,8 @@ func (s *Store) ListUserStarGifts(ctx context.Context, ownerID int64) ([]UserSta
 	defer rows.Close()
 	var out []UserStarGiftRow
 	for rows.Next() {
-		var r UserStarGiftRow
-		if err := rows.Scan(&r.ID, &r.GiftID, &r.FromUserID, &r.ToUserID, &r.Message, &r.Saved, &r.Converted, &r.Date, &r.GiftTitle, &r.GiftStars, &r.Slug, &r.ResellStars, &r.Upgraded); err != nil {
+		r, err := scanUserStarGift(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -703,51 +776,374 @@ func (s *Store) ListUserStarGifts(ctx context.Context, ownerID int64) ([]UserSta
 	return out, rows.Err()
 }
 
-func (s *Store) SaveUserStarGift(ctx context.Context, userGiftID int64, saved bool) error {
-	_, err := s.pool.Exec(ctx, `UPDATE user_star_gifts SET saved = $2 WHERE id = $1`, userGiftID, saved)
-	return err
+func (s *Store) GetUserStarGiftByID(ctx context.Context, id int64) (*UserStarGiftRow, error) {
+	r, err := scanUserStarGift(s.pool.QueryRow(ctx, userStarGiftSelect+` WHERE u.id = $1 AND NOT u.deleted`, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrGiftNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+func (s *Store) GetUniqueStarGiftBySlug(ctx context.Context, slug string) (*UserStarGiftRow, error) {
+	r, err := scanUserStarGift(s.pool.QueryRow(ctx, userStarGiftSelect+`
+		WHERE r.slug = $1 AND r.upgraded AND NOT u.deleted AND NOT u.converted
+	`, strings.TrimSpace(slug)))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrGiftNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+func (s *Store) ListResaleStarGifts(ctx context.Context, giftID int64, sortByPrice, sortByNum bool, limit int) ([]UserStarGiftRow, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	orderBy := "r.user_gift_id DESC"
+	if sortByPrice {
+		orderBy = "r.resell_stars ASC, r.user_gift_id DESC"
+	} else if sortByNum {
+		orderBy = "r.num ASC, r.user_gift_id DESC"
+	}
+	var rows pgx.Rows
+	var err error
+	if giftID > 0 {
+		rows, err = s.pool.Query(ctx, userStarGiftSelect+`
+			WHERE r.listed AND r.upgraded AND NOT u.deleted AND NOT u.converted AND u.gift_id = $1
+			ORDER BY `+orderBy+` LIMIT $2
+		`, giftID, limit)
+	} else {
+		rows, err = s.pool.Query(ctx, userStarGiftSelect+`
+			WHERE r.listed AND r.upgraded AND NOT u.deleted AND NOT u.converted
+			ORDER BY `+orderBy+` LIMIT $1
+		`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []UserStarGiftRow
+	for rows.Next() {
+		r, err := scanUserStarGift(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SaveUserStarGift(ctx context.Context, ownerID, userGiftID int64, saved bool) error {
+	ct, err := s.pool.Exec(ctx, `
+		UPDATE user_star_gifts SET saved = $3 WHERE id = $1 AND to_user_id = $2 AND NOT deleted
+	`, userGiftID, ownerID, saved)
+	if err != nil {
+		return err
+	}
+	if ct.RowsAffected() == 0 {
+		return ErrForbidden
+	}
+	return nil
+}
+
+func (s *Store) ToggleStarGiftPinned(ctx context.Context, ownerID, userGiftID int64, pinned bool) error {
+	ct, err := s.pool.Exec(ctx, `
+		UPDATE user_star_gifts SET pinned_to_top = $3 WHERE id = $1 AND to_user_id = $2 AND NOT deleted
+	`, userGiftID, ownerID, pinned)
+	if err != nil {
+		return err
+	}
+	if ct.RowsAffected() == 0 {
+		return ErrForbidden
+	}
+	return nil
+}
+
+func (s *Store) DeleteUserStarGift(ctx context.Context, ownerID, userGiftID int64) error {
+	ct, err := s.pool.Exec(ctx, `
+		UPDATE user_star_gifts SET deleted = TRUE WHERE id = $1 AND to_user_id = $2 AND NOT deleted
+	`, userGiftID, ownerID)
+	if err != nil {
+		return err
+	}
+	if ct.RowsAffected() == 0 {
+		return ErrForbidden
+	}
+	_, _ = s.pool.Exec(ctx, `UPDATE star_gift_resale SET listed = FALSE, resell_stars = 0 WHERE user_gift_id = $1`, userGiftID)
+	return nil
 }
 
 func (s *Store) ConvertUserStarGift(ctx context.Context, userID, userGiftID int64) (int64, error) {
-	var giftID int64
-	var conv bool
-	err := s.pool.QueryRow(ctx, `SELECT gift_id, converted FROM user_star_gifts WHERE id = $1 AND to_user_id = $2`, userGiftID, userID).Scan(&giftID, &conv)
-	if err != nil || conv {
+	if _, _, err := s.EnsureStarsAccount(ctx, userID); err != nil {
 		return 0, err
 	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+
+	var giftID, ownerID int64
+	var conv, del bool
+	err = tx.QueryRow(ctx, `
+		SELECT gift_id, to_user_id, converted, deleted FROM user_star_gifts WHERE id = $1 FOR UPDATE
+	`, userGiftID).Scan(&giftID, &ownerID, &conv, &del)
+	if errors.Is(err, pgx.ErrNoRows) || del {
+		return 0, ErrGiftNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	if ownerID != userID {
+		return 0, ErrForbidden
+	}
+	if conv {
+		return 0, ErrGiftAlreadyConverted
+	}
+
 	var stars int64 = 50
-	_ = s.pool.QueryRow(ctx, `SELECT stars FROM star_gifts WHERE id = $1`, giftID).Scan(&stars)
+	_ = tx.QueryRow(ctx, `SELECT stars FROM star_gifts WHERE id = $1`, giftID).Scan(&stars)
 	credit := stars / 2
 	if credit <= 0 {
-		credit = 25
+		credit = 1
 	}
-	_, _ = s.pool.Exec(ctx, `UPDATE user_star_gifts SET converted = TRUE WHERE id = $1`, userGiftID)
-	newBal, _, err := s.AddStarsTransaction(ctx, userID, PeerTypeUser, userID, credit, "Converted Star Gift", fmt.Sprintf("gift #%d", userGiftID))
-	return newBal, err
+	if _, err := tx.Exec(ctx, `UPDATE user_star_gifts SET converted = TRUE WHERE id = $1`, userGiftID); err != nil {
+		return 0, err
+	}
+	_, _ = tx.Exec(ctx, `UPDATE star_gift_resale SET listed = FALSE, resell_stars = 0 WHERE user_gift_id = $1`, userGiftID)
+
+	var newBal int64
+	err = tx.QueryRow(ctx, `
+		UPDATE stars_accounts SET balance = balance + $2, updated_at = NOW() WHERE user_id = $1 RETURNING balance
+	`, userID, credit).Scan(&newBal)
+	if err != nil {
+		return 0, err
+	}
+	stxID := "stx_" + randHexStr(8)
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO stars_transactions (id, user_id, peer_type, peer_id, amount, title, description)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+	`, stxID, userID, PeerTypeUser, userID, credit, "Converted Star Gift", fmt.Sprintf("gift #%d", userGiftID)); err != nil {
+		return 0, err
+	}
+	return newBal, tx.Commit(ctx)
 }
 
-func (s *Store) TransferUserStarGift(ctx context.Context, userGiftID, newOwnerID int64) error {
-	_, _ = s.pool.Exec(ctx, `UPDATE star_gift_resale SET owner_id = $2, listed = FALSE WHERE user_gift_id = $1`, userGiftID, newOwnerID)
-	_, err := s.pool.Exec(ctx, `UPDATE user_star_gifts SET to_user_id = $2 WHERE id = $1`, userGiftID, newOwnerID)
-	return err
+func (s *Store) TransferUserStarGift(ctx context.Context, fromOwnerID, userGiftID, newOwnerID int64) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var ownerID int64
+	var conv, del bool
+	err = tx.QueryRow(ctx, `
+		SELECT to_user_id, converted, deleted FROM user_star_gifts WHERE id = $1 FOR UPDATE
+	`, userGiftID).Scan(&ownerID, &conv, &del)
+	if errors.Is(err, pgx.ErrNoRows) || del {
+		return ErrGiftNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if ownerID != fromOwnerID {
+		return ErrForbidden
+	}
+	if conv {
+		return ErrGiftAlreadyConverted
+	}
+	if _, err := tx.Exec(ctx, `UPDATE star_gift_resale SET owner_id = $2, listed = FALSE, resell_stars = 0 WHERE user_gift_id = $1`, userGiftID, newOwnerID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE user_star_gifts SET to_user_id = $2, pinned_to_top = FALSE WHERE id = $1`, userGiftID, newOwnerID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
-func (s *Store) UpgradeUserStarGift(ctx context.Context, ownerID, userGiftID int64) (string, error) {
+func (s *Store) UpgradeUserStarGift(ctx context.Context, ownerID, userGiftID, costStars int64) (string, error) {
+	if costStars > 0 {
+		if _, _, err := s.EnsureStarsAccount(ctx, ownerID); err != nil {
+			return "", err
+		}
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback(ctx)
+
+	var giftID, curOwner int64
+	var conv, del bool
+	err = tx.QueryRow(ctx, `
+		SELECT gift_id, to_user_id, converted, deleted FROM user_star_gifts WHERE id = $1 FOR UPDATE
+	`, userGiftID).Scan(&giftID, &curOwner, &conv, &del)
+	if errors.Is(err, pgx.ErrNoRows) || del {
+		return "", ErrGiftNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	if curOwner != ownerID {
+		return "", ErrForbidden
+	}
+	if conv {
+		return "", ErrGiftAlreadyConverted
+	}
+	var alreadyUpgraded bool
+	_ = tx.QueryRow(ctx, `SELECT upgraded FROM star_gift_resale WHERE user_gift_id = $1`, userGiftID).Scan(&alreadyUpgraded)
+	if alreadyUpgraded {
+		return "", ErrGiftAlreadyUpgraded
+	}
+	if costStars > 0 {
+		var newBal int64
+		err = tx.QueryRow(ctx, `
+			UPDATE stars_accounts SET balance = balance - $2, updated_at = NOW()
+			WHERE user_id = $1 AND balance >= $2 RETURNING balance
+		`, ownerID, costStars).Scan(&newBal)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", ErrInsufficientFunds
+		}
+		if err != nil {
+			return "", err
+		}
+		stxID := "stx_" + randHexStr(8)
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO stars_transactions (id, user_id, peer_type, peer_id, amount, title, description)
+			VALUES ($1, $2, $3, $4, $5, $6, $7)
+		`, stxID, ownerID, PeerTypeUser, ownerID, -costStars, "Upgrade Star Gift", fmt.Sprintf("gift #%d", userGiftID)); err != nil {
+			return "", err
+		}
+	}
+	var nextNum int32
+	_ = tx.QueryRow(ctx, `
+		SELECT COALESCE(MAX(r.num), 0) + 1
+		FROM star_gift_resale r JOIN user_star_gifts u ON u.id = r.user_gift_id
+		WHERE u.gift_id = $1
+	`, giftID).Scan(&nextNum)
+	if nextNum <= 0 {
+		nextNum = 1
+	}
 	slug := fmt.Sprintf("margelet_gift_%d", userGiftID)
-	_, err := s.pool.Exec(ctx, `
-		INSERT INTO star_gift_resale (user_gift_id, owner_id, slug, num, upgraded) VALUES ($1, $2, $3, 1, TRUE)
-		ON CONFLICT (user_gift_id) DO UPDATE SET upgraded = TRUE, slug = EXCLUDED.slug
-	`, userGiftID, ownerID, slug)
-	return slug, err
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO star_gift_resale (user_gift_id, owner_id, slug, num, upgraded) VALUES ($1, $2, $3, $4, TRUE)
+		ON CONFLICT (user_gift_id) DO UPDATE SET upgraded = TRUE, slug = EXCLUDED.slug, owner_id = EXCLUDED.owner_id
+	`, userGiftID, ownerID, slug, nextNum); err != nil {
+		return "", err
+	}
+	return slug, tx.Commit(ctx)
 }
 
 func (s *Store) SetStarGiftResalePrice(ctx context.Context, ownerID, userGiftID, price int64) error {
+	if price < 0 {
+		return ErrInvalidAmount
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var curOwner int64
+	var conv, del bool
+	err = tx.QueryRow(ctx, `
+		SELECT to_user_id, converted, deleted FROM user_star_gifts WHERE id = $1 FOR UPDATE
+	`, userGiftID).Scan(&curOwner, &conv, &del)
+	if errors.Is(err, pgx.ErrNoRows) || del {
+		return ErrGiftNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if curOwner != ownerID {
+		return ErrForbidden
+	}
+	if conv {
+		return ErrGiftAlreadyConverted
+	}
 	slug := fmt.Sprintf("margelet_gift_%d", userGiftID)
-	_, err := s.pool.Exec(ctx, `
-		INSERT INTO star_gift_resale (user_gift_id, owner_id, slug, resell_stars, upgraded, listed) VALUES ($1, $2, $3, $4, TRUE, ($4 > 0))
-		ON CONFLICT (user_gift_id) DO UPDATE SET resell_stars = $4, listed = ($4 > 0)
-	`, userGiftID, ownerID, slug, price)
-	return err
+	listed := price > 0
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO star_gift_resale (user_gift_id, owner_id, slug, resell_stars, upgraded, listed) VALUES ($1, $2, $3, $4, TRUE, $5)
+		ON CONFLICT (user_gift_id) DO UPDATE SET owner_id = $2, resell_stars = $4, listed = $5
+	`, userGiftID, ownerID, slug, price, listed); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) BuyResaleStarGift(ctx context.Context, buyerUID, toUID int64, slug string) (*UserStarGiftRow, error) {
+	if _, _, err := s.EnsureStarsAccount(ctx, buyerUID); err != nil {
+		return nil, err
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	var userGiftID, sellerUID, price int64
+	var listed, upgraded bool
+	err = tx.QueryRow(ctx, `
+		SELECT user_gift_id, owner_id, resell_stars, listed, upgraded
+		FROM star_gift_resale WHERE slug = $1 FOR UPDATE
+	`, strings.TrimSpace(slug)).Scan(&userGiftID, &sellerUID, &price, &listed, &upgraded)
+	if errors.Is(err, pgx.ErrNoRows) || !listed || !upgraded || price <= 0 {
+		return nil, ErrGiftNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	var buyerBal int64
+	err = tx.QueryRow(ctx, `
+		UPDATE stars_accounts SET balance = balance - $2, updated_at = NOW()
+		WHERE user_id = $1 AND balance >= $2 RETURNING balance
+	`, buyerUID, price).Scan(&buyerBal)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrInsufficientFunds
+	}
+	if err != nil {
+		return nil, err
+	}
+	if _, _, err := s.EnsureStarsAccount(ctx, sellerUID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE stars_accounts SET balance = balance + $2, updated_at = NOW() WHERE user_id = $1
+	`, sellerUID, price); err != nil {
+		return nil, err
+	}
+	buyTxID := "stx_" + randHexStr(8)
+	sellTxID := "stx_" + randHexStr(8)
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO stars_transactions (id, user_id, peer_type, peer_id, amount, title, description)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+	`, buyTxID, buyerUID, PeerTypeUser, sellerUID, -price, "Bought Collectible Gift", slug); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO stars_transactions (id, user_id, peer_type, peer_id, amount, title, description)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+	`, sellTxID, sellerUID, PeerTypeUser, buyerUID, price, "Sold Collectible Gift", slug); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE user_star_gifts SET to_user_id = $2, pinned_to_top = FALSE WHERE id = $1`, userGiftID, toUID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE star_gift_resale SET owner_id = $2, listed = FALSE, resell_stars = 0 WHERE user_gift_id = $1`, userGiftID, toUID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return s.GetUserStarGiftByID(ctx, userGiftID)
 }
 
 type StarGiftCollectionRow struct {
@@ -764,6 +1160,69 @@ func (s *Store) CreateStarGiftCollection(ctx context.Context, pt int16, pid int6
 		INSERT INTO star_gift_collections (peer_type, peer_id, collection_id, title, gift_ids_json) VALUES ($1, $2, $3, $4, $5)
 	`, pt, pid, maxID, title, b)
 	return &StarGiftCollectionRow{CollectionID: maxID, Title: title, GiftIDs: giftIDs}, err
+}
+
+func (s *Store) UpdateStarGiftCollection(ctx context.Context, pt int16, pid int64, colID int32, title *string, addIDs, delIDs, orderIDs []int64) (*StarGiftCollectionRow, error) {
+	var curTitle string
+	var raw json.RawMessage
+	err := s.pool.QueryRow(ctx, `
+		SELECT title, gift_ids_json FROM star_gift_collections WHERE peer_type = $1 AND peer_id = $2 AND collection_id = $3
+	`, pt, pid, colID).Scan(&curTitle, &raw)
+	if err != nil {
+		return nil, err
+	}
+	var curIDs []int64
+	_ = json.Unmarshal(raw, &curIDs)
+	if title != nil {
+		curTitle = *title
+	}
+	delSet := make(map[int64]bool, len(delIDs))
+	for _, id := range delIDs {
+		delSet[id] = true
+	}
+	var nextIDs []int64
+	if len(orderIDs) > 0 {
+		seen := make(map[int64]bool, len(orderIDs))
+		for _, id := range orderIDs {
+			if !delSet[id] && !seen[id] {
+				seen[id] = true
+				nextIDs = append(nextIDs, id)
+			}
+		}
+	} else {
+		seen := make(map[int64]bool, len(curIDs))
+		for _, id := range curIDs {
+			if !delSet[id] && !seen[id] {
+				seen[id] = true
+				nextIDs = append(nextIDs, id)
+			}
+		}
+		for _, id := range addIDs {
+			if !delSet[id] && !seen[id] {
+				seen[id] = true
+				nextIDs = append(nextIDs, id)
+			}
+		}
+	}
+	b, _ := json.Marshal(nextIDs)
+	if _, err := s.pool.Exec(ctx, `
+		UPDATE star_gift_collections SET title = $4, gift_ids_json = $5
+		WHERE peer_type = $1 AND peer_id = $2 AND collection_id = $3
+	`, pt, pid, colID, curTitle, b); err != nil {
+		return nil, err
+	}
+	return &StarGiftCollectionRow{CollectionID: colID, Title: curTitle, GiftIDs: nextIDs}, nil
+}
+
+func (s *Store) ReorderStarGiftCollections(ctx context.Context, pt int16, pid int64, order []int32) error {
+	for idx, colID := range order {
+		if _, err := s.pool.Exec(ctx, `
+			UPDATE star_gift_collections SET sort_order = $4 WHERE peer_type = $1 AND peer_id = $2 AND collection_id = $3
+		`, pt, pid, colID, idx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) ListStarGiftCollections(ctx context.Context, pt int16, pid int64) ([]StarGiftCollectionRow, error) {
@@ -790,6 +1249,74 @@ func (s *Store) ListStarGiftCollections(ctx context.Context, pt int16, pid int64
 func (s *Store) DeleteStarGiftCollection(ctx context.Context, pt int16, pid int64, colID int32) error {
 	_, err := s.pool.Exec(ctx, `DELETE FROM star_gift_collections WHERE peer_type = $1 AND peer_id = $2 AND collection_id = $3`, pt, pid, colID)
 	return err
+}
+
+func (s *Store) CreatePremiumGiftCode(ctx context.Context, fromUID, toUID int64, months int32) (string, error) {
+	if months <= 0 {
+		months = 3
+	}
+	slug := "margelet_prem_" + randHexStr(8)
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO premium_gift_codes (slug, from_user_id, to_user_id, months) VALUES ($1, $2, $3, $4)
+	`, slug, fromUID, toUID, months)
+	return slug, err
+}
+
+type PremiumGiftCodeRow struct {
+	Slug       string
+	FromUserID int64
+	ToUserID   int64
+	Months     int32
+	UsedBy     int64
+	UsedDate   *time.Time
+	CreatedAt  time.Time
+}
+
+func (s *Store) CheckPremiumGiftCode(ctx context.Context, slug string) (*PremiumGiftCodeRow, error) {
+	var r PremiumGiftCodeRow
+	err := s.pool.QueryRow(ctx, `
+		SELECT slug, from_user_id, to_user_id, months, used_by, used_date, created_at
+		FROM premium_gift_codes WHERE slug = $1
+	`, strings.TrimSpace(slug)).Scan(&r.Slug, &r.FromUserID, &r.ToUserID, &r.Months, &r.UsedBy, &r.UsedDate, &r.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrGiftCodeInvalid
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+func (s *Store) ApplyPremiumGiftCode(ctx context.Context, userID int64, slug string) (int32, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+
+	var months int32
+	var usedBy int64
+	err = tx.QueryRow(ctx, `
+		SELECT months, used_by FROM premium_gift_codes WHERE slug = $1 FOR UPDATE
+	`, strings.TrimSpace(slug)).Scan(&months, &usedBy)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, ErrGiftCodeInvalid
+	}
+	if err != nil {
+		return 0, err
+	}
+	if usedBy != 0 {
+		return 0, ErrGiftCodeUsed
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE premium_gift_codes SET used_by = $2, used_date = NOW() WHERE slug = $1
+	`, strings.TrimSpace(slug), userID); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE users SET is_premium = TRUE WHERE id = $1`, userID); err != nil {
+		return 0, err
+	}
+	return months, tx.Commit(ctx)
 }
 
 type BoostRow struct {
@@ -847,26 +1374,102 @@ func (s *Store) ListBoostsForPeer(ctx context.Context, pt int16, pid int64) ([]B
 
 // --- Wallet Transfer, Staking & TonConnect ---
 
-func (s *Store) TransferWalletFunds(ctx context.Context, fromUID, toUID int64, amountNano int64, comment string) (*WalletTxRow, error) {
-	if _, err := s.EnsureWallet(ctx, fromUID); err != nil {
-		return nil, err
+func (s *Store) execWalletTransfer(ctx context.Context, fromW *WalletRow, toUID int64, toAddr string, amountNano, feeNano int64, comment, msgHash string) (*WalletTxRow, error) {
+	if amountNano <= 0 || feeNano < 0 {
+		return nil, ErrInvalidAmount
 	}
-	toW, err := s.EnsureWallet(ctx, toUID)
+	if _, uq, ok := NormalizeTONAddress(toAddr); ok && uq != "" {
+		toAddr = uq
+	}
+	totalDebit := amountNano + feeNano
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
-	tx, err := s.AddWalletTransfer(ctx, fromUID, toW.Address, amountNano, comment)
+	defer tx.Rollback(ctx)
+
+	var newFromBal int64
+	err = tx.QueryRow(ctx, `
+		UPDATE wallets SET balance_nano = balance_nano - $2, seqno = seqno + 1
+		WHERE user_id = $1 AND balance_nano >= $2
+		RETURNING balance_nano
+	`, fromW.UserID, totalDebit).Scan(&newFromBal)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrInsufficientFunds
+	}
 	if err != nil {
 		return nil, err
 	}
-	if toUID != fromUID {
-		_, _ = s.pool.Exec(ctx, `UPDATE wallets SET balance_nano = balance_nano + $2 WHERE user_id = $1`, toUID, amountNano)
+
+	if toUID != 0 && toUID != fromW.UserID {
+		if _, err := tx.Exec(ctx, `UPDATE wallets SET balance_nano = balance_nano + $2 WHERE user_id = $1`, toUID, amountNano); err != nil {
+			return nil, err
+		}
+	}
+
+	txID := "wtx_" + randHexStr(8)
+	if msgHash = strings.TrimSpace(msgHash); msgHash == "" {
+		h := sha256.Sum256([]byte(txID + ":" + randHexStr(16)))
+		msgHash = hex.EncodeToString(h[:])
+	}
+	lt := time.Now().UnixNano() / 1000
+	now := time.Now()
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO wallet_transactions (id, user_id, from_address, to_address, from_user_id, to_user_id, amount_nano, fee_nano, incoming, comment, msg_hash, lt, date)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, FALSE, $9, $10, $11, $12)
+	`, txID, fromW.UserID, fromW.Address, toAddr, fromW.UserID, toUID, -amountNano, feeNano, comment, msgHash, lt, now); err != nil {
+		return nil, err
+	}
+	if toUID != 0 && toUID != fromW.UserID {
 		inID := "wtx_" + randHexStr(8)
-		_, _ = s.pool.Exec(ctx, `
-			INSERT INTO wallet_transactions (id, user_id, to_address, amount_nano, comment, msg_hash) VALUES ($1, $2, $3, $4, $5, $6)
-		`, inID, toUID, toW.Address, amountNano, comment, tx.MsgHash)
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO wallet_transactions (id, user_id, from_address, to_address, from_user_id, to_user_id, amount_nano, fee_nano, incoming, comment, msg_hash, lt, date)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, 0, TRUE, $8, $9, $10, $11)
+		`, inID, toUID, fromW.Address, toAddr, fromW.UserID, toUID, amountNano, comment, msgHash, lt, now); err != nil {
+			return nil, err
+		}
 	}
-	return tx, nil
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return &WalletTxRow{
+		ID: txID, UserID: fromW.UserID, FromAddress: fromW.Address, ToAddress: toAddr,
+		FromUserID: fromW.UserID, ToUserID: toUID, AmountNano: -amountNano, FeeNano: feeNano,
+		Incoming: false, Comment: comment, MsgHash: msgHash, LT: lt, Date: now,
+	}, nil
+}
+
+func (s *Store) TransferWalletFunds(ctx context.Context, fromUID, toUID, amountNano, feeNano int64, comment, msgHash string) (*WalletTxRow, error) {
+	fromW, err := s.EnsureWallet(ctx, fromUID)
+	if err != nil {
+		return nil, err
+	}
+	toAddr := fromW.Address
+	if toUID != 0 && toUID != fromUID {
+		toW, err := s.EnsureWallet(ctx, toUID)
+		if err != nil {
+			return nil, err
+		}
+		toAddr = toW.Address
+	}
+	return s.execWalletTransfer(ctx, fromW, toUID, toAddr, amountNano, feeNano, comment, msgHash)
+}
+
+func (s *Store) TransferWalletByAddress(ctx context.Context, fromUID int64, toAddr string, amountNano, feeNano int64, comment, msgHash string) (*WalletTxRow, error) {
+	fromW, err := s.EnsureWallet(ctx, fromUID)
+	if err != nil {
+		return nil, err
+	}
+	toUID := int64(0)
+	if _, uq, ok := NormalizeTONAddress(toAddr); ok && uq != "" {
+		toAddr = uq
+	}
+	if toW, err := s.GetWalletByAddress(ctx, toAddr); err == nil && toW != nil {
+		toUID = toW.UserID
+		toAddr = toW.Address
+	}
+	return s.execWalletTransfer(ctx, fromW, toUID, toAddr, amountNano, feeNano, comment, msgHash)
 }
 
 func (s *Store) SetWalletBackup(ctx context.Context, userID int64, enabled bool) (*WalletRow, error) {
@@ -882,18 +1485,57 @@ func (s *Store) UpdateWalletStake(ctx context.Context, userID int64, delta int64
 	if err != nil {
 		return 0, 0, err
 	}
-	_, _ = s.pool.Exec(ctx, `INSERT INTO wallet_staking (user_id) VALUES ($1) ON CONFLICT DO NOTHING`, userID)
-	err = s.pool.QueryRow(ctx, `
-		UPDATE wallet_staking SET staked_nano = GREATEST(0, staked_nano + $2), updated_at = NOW() WHERE user_id = $1 RETURNING staked_nano
-	`, userID, delta).Scan(&staked)
-	if err == nil && delta != 0 {
-		_, _ = s.pool.Exec(ctx, `UPDATE wallets SET balance_nano = GREATEST(0, balance_nano - $2) WHERE user_id = $1`, userID, delta)
-		w.BalanceNano -= delta
-		if w.BalanceNano < 0 {
-			w.BalanceNano = 0
+	if _, err := s.pool.Exec(ctx, `INSERT INTO wallet_staking (user_id) VALUES ($1) ON CONFLICT DO NOTHING`, userID); err != nil {
+		return 0, 0, err
+	}
+	if delta == 0 {
+		err = s.pool.QueryRow(ctx, `SELECT staked_nano FROM wallet_staking WHERE user_id = $1`, userID).Scan(&staked)
+		return staked, w.BalanceNano, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer tx.Rollback(ctx)
+
+	if delta > 0 {
+		err = tx.QueryRow(ctx, `
+			UPDATE wallets SET balance_nano = balance_nano - $2 WHERE user_id = $1 AND balance_nano >= $2 RETURNING balance_nano
+		`, userID, delta).Scan(&available)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, 0, ErrInsufficientFunds
+		}
+		if err != nil {
+			return 0, 0, err
+		}
+		if err := tx.QueryRow(ctx, `
+			UPDATE wallet_staking SET staked_nano = staked_nano + $2, updated_at = NOW() WHERE user_id = $1 RETURNING staked_nano
+		`, userID, delta).Scan(&staked); err != nil {
+			return 0, 0, err
+		}
+	} else {
+		amt := -delta
+		err = tx.QueryRow(ctx, `
+			UPDATE wallet_staking SET staked_nano = staked_nano - $2, updated_at = NOW()
+			WHERE user_id = $1 AND staked_nano >= $2 RETURNING staked_nano
+		`, userID, amt).Scan(&staked)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, 0, ErrInsufficientFunds
+		}
+		if err != nil {
+			return 0, 0, err
+		}
+		if err := tx.QueryRow(ctx, `
+			UPDATE wallets SET balance_nano = balance_nano + $2 WHERE user_id = $1 RETURNING balance_nano
+		`, userID, amt).Scan(&available); err != nil {
+			return 0, 0, err
 		}
 	}
-	return staked, w.BalanceNano, err
+	if err := tx.Commit(ctx); err != nil {
+		return 0, 0, err
+	}
+	return staked, available, nil
 }
 
 func (s *Store) CreateTonConnectSession(ctx context.Context, userID int64, dappClientID, manifestURL string, nonce []byte) (int64, error) {
@@ -902,6 +1544,11 @@ func (s *Store) CreateTonConnectSession(ctx context.Context, userID int64, dappC
 		INSERT INTO tonconnect_sessions (id, user_id, dapp_client_id, manifest_url, nonce) VALUES ($1, $2, $3, $4, $5)
 	`, id, userID, dappClientID, manifestURL, nonce)
 	return id, err
+}
+
+func (s *Store) UpdateTonConnectClientID(ctx context.Context, sessID int64, clientID string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE tonconnect_sessions SET client_id = $2 WHERE id = $1`, sessID, clientID)
+	return err
 }
 
 type TonConnectSessionRow struct {

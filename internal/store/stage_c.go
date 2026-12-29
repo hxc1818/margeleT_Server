@@ -2,18 +2,28 @@ package store
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+)
+
+var (
+	ErrInsufficientFunds    = errors.New("insufficient funds")
+	ErrInvalidAmount        = errors.New("invalid amount")
+	ErrGiftNotFound         = errors.New("gift not found")
+	ErrGiftSoldOut          = errors.New("gift sold out")
+	ErrForbidden            = errors.New("forbidden")
+	ErrGiftAlreadyUpgraded  = errors.New("gift already upgraded")
+	ErrGiftAlreadyConverted = errors.New("gift already converted")
+	ErrGiftCodeInvalid      = errors.New("gift code invalid")
+	ErrGiftCodeUsed         = errors.New("gift code already used")
 )
 
 func randPosInt64() int64 {
@@ -267,19 +277,41 @@ func (s *Store) AddStarsTransaction(ctx context.Context, userID int64, peerType 
 	if _, _, err := s.EnsureStarsAccount(ctx, userID); err != nil {
 		return 0, "", err
 	}
-	txID := "stx_" + randHexStr(8)
-	var newBal int64
-	err := s.pool.QueryRow(ctx, `
-		UPDATE stars_accounts SET balance = GREATEST(0, balance + $2), updated_at = NOW()
-		WHERE user_id = $1 RETURNING balance
-	`, userID, delta).Scan(&newBal)
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return 0, "", err
 	}
-	_, _ = s.pool.Exec(ctx, `
+	defer tx.Rollback(ctx)
+
+	var newBal int64
+	if delta < 0 {
+		need := -delta
+		err = tx.QueryRow(ctx, `
+			UPDATE stars_accounts SET balance = balance - $2, updated_at = NOW()
+			WHERE user_id = $1 AND balance >= $2 RETURNING balance
+		`, userID, need).Scan(&newBal)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, "", ErrInsufficientFunds
+		}
+	} else {
+		err = tx.QueryRow(ctx, `
+			UPDATE stars_accounts SET balance = balance + $2, updated_at = NOW()
+			WHERE user_id = $1 RETURNING balance
+		`, userID, delta).Scan(&newBal)
+	}
+	if err != nil {
+		return 0, "", err
+	}
+	txID := "stx_" + randHexStr(8)
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO stars_transactions (id, user_id, peer_type, peer_id, amount, title, description)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
-	`, txID, userID, peerType, peerID, delta, title, desc)
+	`, txID, userID, peerType, peerID, delta, title, desc); err != nil {
+		return 0, "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, "", err
+	}
 	return newBal, txID, nil
 }
 
@@ -306,7 +338,7 @@ func (s *Store) ListStarsTransactions(ctx context.Context, userID int64, limit i
 	return out, rows.Err()
 }
 
-func (s *Store) ListStarGifts(ctx context.Context) ([]StarGiftRow, error) {
+func (s *Store) ensureStarGiftsSeeded(ctx context.Context) {
 	_, _ = s.pool.Exec(ctx, `
 		INSERT INTO star_gifts (id, title, stars, limited, total, remains, sticker_doc_id)
 		VALUES (5001, 'Delicious Cake', 50, false, 0, 0, 0),
@@ -314,6 +346,10 @@ func (s *Store) ListStarGifts(ctx context.Context) ([]StarGiftRow, error) {
 		       (5003, 'Blue Diamond', 500, true, 500, 500, 0)
 		ON CONFLICT DO NOTHING
 	`)
+}
+
+func (s *Store) ListStarGifts(ctx context.Context) ([]StarGiftRow, error) {
+	s.ensureStarGiftsSeeded(ctx)
 	rows, err := s.pool.Query(ctx, `SELECT id, title, stars, limited, total, remains, sticker_doc_id FROM star_gifts ORDER BY id ASC`)
 	if err != nil {
 		return nil, err
@@ -330,74 +366,48 @@ func (s *Store) ListStarGifts(ctx context.Context) ([]StarGiftRow, error) {
 	return out, rows.Err()
 }
 
+func (s *Store) GetStarGiftByID(ctx context.Context, giftID int64) (*StarGiftRow, error) {
+	s.ensureStarGiftsSeeded(ctx)
+	var g StarGiftRow
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, title, stars, limited, total, remains, sticker_doc_id
+		FROM star_gifts WHERE id = $1
+	`, giftID).Scan(&g.ID, &g.Title, &g.Stars, &g.Limited, &g.Total, &g.Remains, &g.StickerDocID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrGiftNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &g, nil
+}
+
 // --- Wallet & TON Ledger ---
 
 type WalletRow struct {
-	UserID        int64
-	Address       string
-	PublicKey     []byte
-	BalanceNano   int64
-	BackupEnabled bool
+	UserID           int64
+	Address          string
+	PublicKey        []byte
+	BalanceNano      int64
+	BackupEnabled    bool
+	Seqno            int32
+	CardStickersJSON json.RawMessage
 }
 
 type WalletTxRow struct {
-	ID         string
-	UserID     int64
-	ToAddress  string
-	AmountNano int64
-	Comment    string
-	MsgHash    string
-	Date       time.Time
-}
-
-func crc16CCITT(data []byte) uint16 {
-	var crc uint16
-	for _, b := range data {
-		crc ^= uint16(b) << 8
-		for i := 0; i < 8; i++ {
-			if (crc & 0x8000) != 0 {
-				crc = (crc << 1) ^ 0x1021
-			} else {
-				crc <<= 1
-			}
-		}
-	}
-	return crc
-}
-
-// FormatTONAddress returns a valid 48-character base64url non-bounceable TON address
-// (tag 0x51, workchain 0x00, deterministic 32-byte hash, CRC16-CCITT checksum).
-func FormatTONAddress(userID int64) string {
-	var raw [36]byte
-	raw[0] = 0x51 // non-bounceable user-friendly flag ("UQ...")
-	raw[1] = 0x00 // workchain 0
-	h := sha256.Sum256([]byte(fmt.Sprintf("margelet-wallet:%d", userID)))
-	copy(raw[2:34], h[:])
-	crc := crc16CCITT(raw[:34])
-	binary.BigEndian.PutUint16(raw[34:36], crc)
-	return base64.RawURLEncoding.EncodeToString(raw[:])
-}
-
-// FormatTONPublicKey returns a deterministic valid 32-byte Ed25519 public key for userID.
-func FormatTONPublicKey(userID int64) []byte {
-	seed := sha256.Sum256([]byte(fmt.Sprintf("margelet-wallet-ed25519:%d", userID)))
-	priv := ed25519.NewKeyFromSeed(seed[:])
-	pub := priv.Public().(ed25519.PublicKey)
-	out := make([]byte, len(pub))
-	copy(out, pub)
-	return out
-}
-
-func isAllZero(b []byte) bool {
-	if len(b) == 0 {
-		return true
-	}
-	for _, v := range b {
-		if v != 0 {
-			return false
-		}
-	}
-	return true
+	ID          string
+	UserID      int64
+	FromAddress string
+	ToAddress   string
+	FromUserID  int64
+	ToUserID    int64
+	AmountNano  int64
+	FeeNano     int64
+	Incoming    bool
+	Comment     string
+	MsgHash     string
+	LT          int64
+	Date        time.Time
 }
 
 func (s *Store) EnsureWallet(ctx context.Context, userID int64) (*WalletRow, error) {
@@ -411,8 +421,9 @@ func (s *Store) EnsureWallet(ctx context.Context, userID int64) (*WalletRow, err
 	}
 	var w WalletRow
 	err = s.pool.QueryRow(ctx, `
-		SELECT user_id, address, public_key, balance_nano, backup_enabled FROM wallets WHERE user_id = $1
-	`, userID).Scan(&w.UserID, &w.Address, &w.PublicKey, &w.BalanceNano, &w.BackupEnabled)
+		SELECT user_id, address, public_key, balance_nano, backup_enabled, seqno, card_stickers_json
+		FROM wallets WHERE user_id = $1
+	`, userID).Scan(&w.UserID, &w.Address, &w.PublicKey, &w.BalanceNano, &w.BackupEnabled, &w.Seqno, &w.CardStickersJSON)
 	if err == nil && (len(w.Address) != 48 || isAllZero(w.PublicKey)) {
 		// Auto-upgrade legacy non-CRC16 addresses and zero placeholder pubkeys.
 		_, _ = s.pool.Exec(ctx, `UPDATE wallets SET address = $2, public_key = $3 WHERE user_id = $1`, userID, addr, pub)
@@ -423,41 +434,60 @@ func (s *Store) EnsureWallet(ctx context.Context, userID int64) (*WalletRow, err
 }
 
 func (s *Store) GetWalletByAddress(ctx context.Context, addr string) (*WalletRow, error) {
+	trimmed := strings.TrimSpace(addr)
+	if trimmed == "" {
+		return nil, pgx.ErrNoRows
+	}
+	_, uq, ok := NormalizeTONAddress(trimmed)
+	lookup := trimmed
+	if ok && uq != "" {
+		lookup = uq
+	}
 	var w WalletRow
 	err := s.pool.QueryRow(ctx, `
-		SELECT user_id, address, public_key, balance_nano, backup_enabled FROM wallets WHERE address = $1
-	`, addr).Scan(&w.UserID, &w.Address, &w.PublicKey, &w.BalanceNano, &w.BackupEnabled)
+		SELECT user_id, address, public_key, balance_nano, backup_enabled, seqno, card_stickers_json
+		FROM wallets WHERE address = $1 OR address = $2
+	`, lookup, trimmed).Scan(&w.UserID, &w.Address, &w.PublicKey, &w.BalanceNano, &w.BackupEnabled, &w.Seqno, &w.CardStickersJSON)
 	if err != nil {
 		return nil, err
 	}
 	return &w, nil
 }
 
-func (s *Store) AddWalletTransfer(ctx context.Context, userID int64, toAddr string, amountNano int64, comment string) (*WalletTxRow, error) {
+func (s *Store) SetWalletCardStickers(ctx context.Context, userID int64, stickersJSON json.RawMessage) error {
 	if _, err := s.EnsureWallet(ctx, userID); err != nil {
-		return nil, err
+		return err
 	}
-	txID := "wtx_" + randHexStr(8)
-	hash := randHexStr(16)
-	_, err := s.pool.Exec(ctx, `UPDATE wallets SET balance_nano = GREATEST(0, balance_nano - $2) WHERE user_id = $1`, userID, amountNano)
-	if err != nil {
-		return nil, err
+	if len(stickersJSON) == 0 {
+		stickersJSON = json.RawMessage(`[]`)
 	}
-	_, err = s.pool.Exec(ctx, `
-		INSERT INTO wallet_transactions (id, user_id, to_address, amount_nano, comment, msg_hash)
-		VALUES ($1, $2, $3, $4, $5, $6)
-	`, txID, userID, toAddr, -amountNano, comment, hash)
-	return &WalletTxRow{ID: txID, UserID: userID, ToAddress: toAddr, AmountNano: -amountNano, Comment: comment, MsgHash: hash, Date: time.Now()}, err
+	_, err := s.pool.Exec(ctx, `UPDATE wallets SET card_stickers_json = $2 WHERE user_id = $1`, userID, stickersJSON)
+	return err
+}
+
+func (s *Store) AddWalletTransfer(ctx context.Context, userID int64, toAddr string, amountNano int64, comment string) (*WalletTxRow, error) {
+	return s.TransferWalletByAddress(ctx, userID, toAddr, amountNano, 5000000, comment, "")
 }
 
 func (s *Store) ListWalletTransactions(ctx context.Context, userID int64, limit int) ([]WalletTxRow, error) {
+	return s.ListWalletTransactionsFiltered(ctx, userID, true, true, limit)
+}
+
+func (s *Store) ListWalletTransactionsFiltered(ctx context.Context, userID int64, inbound, outbound bool, limit int) ([]WalletTxRow, error) {
 	if limit <= 0 {
 		limit = 20
 	}
+	if !inbound && !outbound {
+		inbound, outbound = true, true
+	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, user_id, to_address, amount_nano, comment, msg_hash, date
-		FROM wallet_transactions WHERE user_id = $1 ORDER BY date DESC LIMIT $2
-	`, userID, limit)
+		SELECT id, user_id, from_address, to_address, from_user_id, to_user_id,
+		       amount_nano, fee_nano, incoming, comment, msg_hash, lt, date
+		FROM wallet_transactions
+		WHERE user_id = $1
+		  AND (($2 AND (incoming OR amount_nano > 0)) OR ($3 AND (NOT incoming AND amount_nano <= 0)))
+		ORDER BY date DESC, lt DESC LIMIT $4
+	`, userID, inbound, outbound, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -465,7 +495,59 @@ func (s *Store) ListWalletTransactions(ctx context.Context, userID int64, limit 
 	var out []WalletTxRow
 	for rows.Next() {
 		var r WalletTxRow
-		if err := rows.Scan(&r.ID, &r.UserID, &r.ToAddress, &r.AmountNano, &r.Comment, &r.MsgHash, &r.Date); err != nil {
+		if err := rows.Scan(&r.ID, &r.UserID, &r.FromAddress, &r.ToAddress, &r.FromUserID, &r.ToUserID, &r.AmountNano, &r.FeeNano, &r.Incoming, &r.Comment, &r.MsgHash, &r.LT, &r.Date); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListWalletTransactionsByIDs(ctx context.Context, userID int64, ids []string) ([]WalletTxRow, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, user_id, from_address, to_address, from_user_id, to_user_id,
+		       amount_nano, fee_nano, incoming, comment, msg_hash, lt, date
+		FROM wallet_transactions
+		WHERE user_id = $1 AND id = ANY($2)
+		ORDER BY date DESC, lt DESC
+	`, userID, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []WalletTxRow
+	for rows.Next() {
+		var r WalletTxRow
+		if err := rows.Scan(&r.ID, &r.UserID, &r.FromAddress, &r.ToAddress, &r.FromUserID, &r.ToUserID, &r.AmountNano, &r.FeeNano, &r.Incoming, &r.Comment, &r.MsgHash, &r.LT, &r.Date); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListWalletTransactionsByMsgHash(ctx context.Context, hashes []string) ([]WalletTxRow, error) {
+	if len(hashes) == 0 {
+		return nil, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, user_id, from_address, to_address, from_user_id, to_user_id,
+		       amount_nano, fee_nano, incoming, comment, msg_hash, lt, date
+		FROM wallet_transactions
+		WHERE msg_hash = ANY($1)
+		ORDER BY date DESC, lt DESC
+	`, hashes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []WalletTxRow
+	for rows.Next() {
+		var r WalletTxRow
+		if err := rows.Scan(&r.ID, &r.UserID, &r.FromAddress, &r.ToAddress, &r.FromUserID, &r.ToUserID, &r.AmountNano, &r.FeeNano, &r.Incoming, &r.Comment, &r.MsgHash, &r.LT, &r.Date); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
