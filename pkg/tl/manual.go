@@ -7,8 +7,12 @@ import (
 	"io"
 )
 
-// LegacyLangpackGetLanguagesID is the Android parameterless langpack.getLanguages#800fd57d constructor ID.
-const LegacyLangpackGetLanguagesID uint32 = 0x800fd57d
+// Legacy Android langpack constructor IDs still emitted by DrKLO/Telegram.
+const (
+	LegacyLangpackGetLangPackID  uint32 = 0x9ab5c58e
+	LegacyLangpackGetStringsID   uint32 = 0x2e1ee318
+	LegacyLangpackGetLanguagesID uint32 = 0x800fd57d
+)
 
 // ManualConstructors holds MTProto core container constructors parsed manually.
 var ManualConstructors = map[uint32]func() Object{
@@ -17,7 +21,69 @@ var ManualConstructors = map[uint32]func() Object{
 	GzipPackedID:                 func() Object { return &GzipPacked{} },
 	RPCResultID:                  func() Object { return &RPCResult{} },
 	VectorConstructorID:          func() Object { return &VectorObject[Object]{} },
+	LegacyLangpackGetLangPackID:  func() Object { return &LegacyLangpackGetLangPackRequest{} },
+	LegacyLangpackGetStringsID:   func() Object { return &LegacyLangpackGetStringsRequest{} },
 	LegacyLangpackGetLanguagesID: func() Object { return &LegacyLangpackGetLanguagesRequest{} },
+}
+
+// LegacyLangpackGetLangPackRequest implements legacy Android langpack.getLangPack#9ab5c58e.
+type LegacyLangpackGetLangPackRequest struct {
+	LangCode string
+}
+
+func (*LegacyLangpackGetLangPackRequest) TypeID() uint32     { return LegacyLangpackGetLangPackID }
+func (*LegacyLangpackGetLangPackRequest) MethodName() string { return "langpack.getLangPack" }
+func (x *LegacyLangpackGetLangPackRequest) Encode(b *Buffer) error {
+	return b.PutString(x.LangCode)
+}
+func (x *LegacyLangpackGetLangPackRequest) Decode(b *Buffer) error {
+	v, err := b.String()
+	if err != nil {
+		return err
+	}
+	x.LangCode = v
+	return nil
+}
+
+// LegacyLangpackGetStringsRequest implements legacy Android langpack.getStrings#2e1ee318.
+type LegacyLangpackGetStringsRequest struct {
+	LangCode string
+	Keys     []string
+}
+
+func (*LegacyLangpackGetStringsRequest) TypeID() uint32     { return LegacyLangpackGetStringsID }
+func (*LegacyLangpackGetStringsRequest) MethodName() string { return "langpack.getStrings" }
+func (x *LegacyLangpackGetStringsRequest) Encode(b *Buffer) error {
+	if err := b.PutString(x.LangCode); err != nil {
+		return err
+	}
+	EncodeVectorHeader(b, len(x.Keys))
+	for _, k := range x.Keys {
+		if err := b.PutString(k); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func (x *LegacyLangpackGetStringsRequest) Decode(b *Buffer) error {
+	v, err := b.String()
+	if err != nil {
+		return err
+	}
+	x.LangCode = v
+	n, err := DecodeVectorHeader(b)
+	if err != nil {
+		return err
+	}
+	x.Keys = make([]string, n)
+	for i := 0; i < n; i++ {
+		s, err := b.String()
+		if err != nil {
+			return err
+		}
+		x.Keys[i] = s
+	}
+	return nil
 }
 
 // LegacyLangpackGetLanguagesRequest implements legacy Android langpack.getLanguages#800fd57d.

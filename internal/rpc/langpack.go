@@ -32,17 +32,25 @@ var builtInLanguages = []tl.LangPackLanguageClass{
 
 func (r *Router) registerLangpack() {
 	r.register(&tl.LangpackGetLangPackRequest{}, r.langpackGetLangPack)
+	r.register(&tl.LegacyLangpackGetLangPackRequest{}, r.langpackGetLangPack)
 	r.register(&tl.LangpackGetLanguagesRequest{}, r.langpackGetLanguages)
 	r.register(&tl.LegacyLangpackGetLanguagesRequest{}, r.langpackGetLanguages)
 	r.register(&tl.LangpackGetLanguageRequest{}, r.langpackGetLanguage)
 	r.register(&tl.LangpackGetStringsRequest{}, r.langpackGetStrings)
+	r.register(&tl.LegacyLangpackGetStringsRequest{}, r.langpackGetStrings)
 	r.register(&tl.LangpackGetDifferenceRequest{}, r.langpackGetDifference)
 }
 
 func (r *Router) langpackGetLangPack(_ context.Context, _ *session.SessionContext, req tl.Function) (tl.Object, error) {
-	in := req.(*tl.LangpackGetLangPackRequest)
+	var langCode string
+	switch in := req.(type) {
+	case *tl.LangpackGetLangPackRequest:
+		langCode = in.LangCode
+	case *tl.LegacyLangpackGetLangPackRequest:
+		langCode = in.LangCode
+	}
 	return &tl.LangPackDifference{
-		LangCode:    in.LangCode,
+		LangCode:    langCode,
 		FromVersion: 0,
 		Version:     1,
 		Strings: []tl.LangPackStringClass{
@@ -68,9 +76,15 @@ func (r *Router) langpackGetLanguage(_ context.Context, _ *session.SessionContex
 }
 
 func (r *Router) langpackGetStrings(_ context.Context, _ *session.SessionContext, req tl.Function) (tl.Object, error) {
-	in := req.(*tl.LangpackGetStringsRequest)
-	out := make([]tl.LangPackStringClass, 0, len(in.Keys))
-	for _, k := range in.Keys {
+	var keys []string
+	switch in := req.(type) {
+	case *tl.LangpackGetStringsRequest:
+		keys = in.Keys
+	case *tl.LegacyLangpackGetStringsRequest:
+		keys = in.Keys
+	}
+	out := make([]tl.LangPackStringClass, 0, len(keys))
+	for _, k := range keys {
 		out = append(out, &tl.LangPackString{Key: k, Value: k})
 	}
 	return &tl.VectorObject[tl.LangPackStringClass]{Items: out}, nil

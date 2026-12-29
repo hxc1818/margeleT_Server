@@ -532,13 +532,27 @@ func TestMTProtoEndToEnd(t *testing.T) {
 	alice := registerUser(cliA, "+15550001001", "Alice", "Tester", "alice")
 	bob := registerUser(cliB, "+15550001002", "Bob", "Tester", "bob")
 
-	// Verify Android legacy parameterless langpack.getLanguages#0x800fd57d round-trip
+	// Verify Android legacy langpack constructors (0x800fd57d, 0x9ab5c58e, 0x2e1ee318) round-trip
 	legacyLangObj, err := cliA.Invoke(&tl.LegacyLangpackGetLanguagesRequest{})
 	if err != nil {
 		t.Fatalf("legacy langpack.getLanguages: %v", err)
 	}
 	if vec, ok := legacyLangObj.(*tl.VectorObject[tl.Object]); !ok || len(vec.Items) == 0 {
 		t.Fatalf("expected non-empty VectorObject of languages, got %T", legacyLangObj)
+	}
+	legacyPackObj, err := cliA.Invoke(&tl.LegacyLangpackGetLangPackRequest{LangCode: "en"})
+	if err != nil {
+		t.Fatalf("legacy langpack.getLangPack: %v", err)
+	}
+	if diff, ok := legacyPackObj.(*tl.LangPackDifference); !ok || diff.LangCode != "en" {
+		t.Fatalf("expected LangPackDifference(en), got %T (%+v)", legacyPackObj, legacyPackObj)
+	}
+	legacyStrObj, err := cliA.Invoke(&tl.LegacyLangpackGetStringsRequest{LangCode: "en", Keys: []string{"lng_app_name"}})
+	if err != nil {
+		t.Fatalf("legacy langpack.getStrings: %v", err)
+	}
+	if vec, ok := legacyStrObj.(*tl.VectorObject[tl.Object]); !ok || len(vec.Items) != 1 {
+		t.Fatalf("expected 1-item VectorObject of LangPackString, got %T", legacyStrObj)
 	}
 
 	// Resolve Bob's username from Alice
