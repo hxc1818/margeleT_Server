@@ -86,14 +86,17 @@ jobs:
           fi
           chmod +x gradlew
 
-      - name: Gradle Cache
+      - name: Gradle & NDK Cache
         uses: actions/cache@v4
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: android-gradle-${{ hashFiles('TelegramAndroid/gradle/wrapper/gradle-wrapper.properties', 'TelegramAndroid/build.gradle', 'TelegramAndroid/TMessagesProj/build.gradle') }}
-          restore-keys: android-gradle-
+            TelegramAndroid/TMessagesProj/.cxx
+          key: android-gradle-cxx-${{ hashFiles('TelegramAndroid/gradle/wrapper/gradle-wrapper.properties', 'TelegramAndroid/build.gradle', 'TelegramAndroid/TMessagesProj/build.gradle', 'clients/android/patches/*.patch') }}
+          restore-keys: |
+            android-gradle-cxx-
+            android-gradle-
 
       - name: Build MargeleT Debug APK
         env:
