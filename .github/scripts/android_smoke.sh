@@ -2,11 +2,15 @@
 set -euo pipefail
 
 mkdir -p /tmp/smoke /tmp/margelet-data
-export MARGELET_ADVERTISE_HOST=10.0.2.2
+export MARGELET_ADVERTISE_HOST=127.0.0.1
 export MARGELET_DATA_DIR=/tmp/margelet-data
 export MARGELET_RSA_KEY=/tmp/margelet-data/server_rsa.pem
 export MARGELET_MTPROTO_ADDR=:4430
 export MARGELET_BOOTSTRAP_ADDR=:8080
+
+# Forward emulator localhost ports straight to host margeleT_Server
+adb reverse tcp:8080 tcp:8080
+adb reverse tcp:4430 tcp:4430
 
 nohup /tmp/margelet-server > /tmp/smoke/server.log 2>&1 &
 SERVER_PID=$!
@@ -22,13 +26,17 @@ done
 cat /tmp/smoke/servers.json
 echo
 
+echo "Checking emulator reachability to 127.0.0.1:8080:"
+adb shell 'curl -sS -m 5 http://127.0.0.1:8080/servers.json || toybox wget -qO- http://127.0.0.1:8080/servers.json || true'
+echo
+
 APK="$(find /tmp/apk -name '*.apk' | head -n 1)"
 echo "Installing $APK"
 adb install -r -g "$APK"
 adb logcat -c
 
 adb shell monkey -p org.telegram.messenger.beta -c android.intent.category.LAUNCHER 1
-sleep 10
+sleep 12
 
 python3 - <<'PY'
 import re, subprocess, time, xml.etree.ElementTree as ET
@@ -96,16 +104,7 @@ def check_alive(tag):
     print(f"[{tag}] pid={pid!r}")
     return bool(pid)
 
-def clear_and_type(node, text):
-    tap(node["cx"], node["cy"])
-    time.sleep(0.5)
-    adb("shell", "input", "keyevent", "KEYCODE_MOVE_END")
-    for _ in range(max(len(node["text"]) + 5, 10)):
-        adb("shell", "input", "keyevent", "KEYCODE_DEL")
-    adb("shell", "input", "text", text)
-    time.sleep(0.5)
-
-# 1. Open MargeleT Server switcher
+# 1. Open MargeleT Server switcher (auto-fetches default http://127.0.0.1:8080/servers.json)
 for step in range(1, 6):
     check_alive(f"open_step{step}")
     nodes = parse_nodes(dump_ui(f"step{step}"))
@@ -114,7 +113,7 @@ for step in range(1, 6):
     srv = find_node(nodes, "MargeleT Server")
     if srv:
         tap(srv["cx"], srv["cy"])
-        time.sleep(2)
+        time.sleep(5)
         break
     btn = find_node(nodes, "Start Messaging")
     if btn:
@@ -123,65 +122,66 @@ for step in range(1, 6):
         continue
     time.sleep(2)
 
-# 2. Configure bootstrap URL and tap REFRESH
+# 2. Tap discovered server item (or REFRESH then select)
 nodes = parse_nodes(dump_ui("server_dialog"))
 snap("server_dialog")
 log_nodes("server_dialog", nodes)
-edits = [n for n in nodes if "EditText" in n["cls"]]
-if edits:
-    clear_and_type(edits[0], "http://10.0.2.2:8080/servers.json")
-    adb("shell", "input", "keyevent", "KEYCODE_BACK")
-    time.sleep(1)
-nodes = parse_nodes(dump_ui("server_dialog_after_url"))
-refresh = find_node(nodes, "REFRESH")
-if refresh:
-    tap(refresh["cx"], refresh["cy"])
-    time.sleep(5)
 
-nodes = parse_nodes(dump_ui("after_refresh"))
-snap("after_refresh")
-log_nodes("after_refresh", nodes)
-# Tap discovered server item if listed
-picked = None
-for n in nodes:
-    if n["cls"] == "android.widget.TextView" and ("10.0.2.2" in n["text"] or "local server" in n["text"].lower() or "dc 2" in n["text"].lower()):
-        picked = n
-        break
+def pick_server(ns):
+    for n in ns:
+        if n["cls"] == "android.widget.TextView" and (
+            "127.0.0.1" in n["text"] or "local server" in n["text"].lower() or "(dc " in n["text"].lower()
+        ):
+            return n
+    return None
+
+picked = pick_server(nodes)
+if not picked:
+    refresh = find_node(nodes, "REFRESH")
+    if refresh:
+        tap(refresh["cx"], refresh["cy"])
+        time.sleep(5)
+    nodes = parse_nodes(dump_ui("after_refresh"))
+    snap("after_refresh")
+    log_nodes("after_refresh", nodes)
+    picked = pick_server(nodes)
+
 if picked:
     print("Selecting discovered server:", picked)
     tap(picked["cx"], picked["cy"])
     time.sleep(3)
 else:
+    print("WARNING: server item not found, tapping CLOSE")
     close = find_node(nodes, "CLOSE")
     if close:
         tap(close["cx"], close["cy"])
         time.sleep(2)
 
-# 3. Ensure we are on phone screen & enter +1 5550001234
+# 3. Enter phone number directly into Phone number field (Country code is already 1)
 nodes = parse_nodes(dump_ui("phone_screen"))
 snap("phone_screen")
 log_nodes("phone_screen", nodes)
-if find_node(nodes, "CLOSE") and find_node(nodes, "REFRESH"):
-    tap(find_node(nodes, "CLOSE")["cx"], find_node(nodes, "CLOSE")["cy"])
-    time.sleep(2)
-    nodes = parse_nodes(dump_ui("phone_screen2"))
-    snap("phone_screen2")
-    log_nodes("phone_screen2", nodes)
+phone_field = find_node(nodes, "Phone number")
+if phone_field and "EditText" in phone_field["cls"]:
+    tap(phone_field["cx"], phone_field["cy"])
+    time.sleep(0.5)
+    adb("shell", "input", "text", "5550001234")
+else:
+    edits = [n for n in nodes if "EditText" in n["cls"]]
+    if len(edits) >= 2:
+        tap(edits[1]["cx"], edits[1]["cy"])
+        time.sleep(0.5)
+        adb("shell", "input", "text", "5550001234")
 
-edits = [n for n in nodes if "EditText" in n["cls"]]
-if len(edits) >= 2:
-    clear_and_type(edits[0], "1")
-    clear_and_type(edits[1], "5550001234")
-elif len(edits) == 1:
-    clear_and_type(edits[0], "15550001234")
-
+time.sleep(1)
 nodes = parse_nodes(dump_ui("phone_filled"))
+log_nodes("phone_filled", nodes)
 nxt = find_node(nodes, "Done", "Next", "Continue")
 if nxt:
     tap(nxt["cx"], nxt["cy"])
 else:
     adb("shell", "input", "keyevent", "KEYCODE_ENTER")
-time.sleep(4)
+time.sleep(5)
 
 # 4. Confirm phone dialog ("Yes")
 nodes = parse_nodes(dump_ui("confirm_phone"))
@@ -206,7 +206,7 @@ if codes:
         tap(edits[0]["cx"], edits[0]["cy"])
         time.sleep(0.5)
     adb("shell", "input", "text", otp)
-    time.sleep(6)
+    time.sleep(8)
 
 # 6. Sign up screen if shown
 check_alive("post_otp")
@@ -215,10 +215,15 @@ snap("post_otp")
 log_nodes("post_otp", nodes)
 edits = [n for n in nodes if "EditText" in n["cls"]]
 if edits:
-    clear_and_type(edits[0], "Smoke")
+    tap(edits[0]["cx"], edits[0]["cy"])
+    time.sleep(0.5)
+    adb("shell", "input", "text", "Smoke")
     if len(edits) >= 2:
-        clear_and_type(edits[1], "Tester")
+        tap(edits[1]["cx"], edits[1]["cy"])
+        time.sleep(0.5)
+        adb("shell", "input", "text", "Tester")
     nodes = parse_nodes(dump_ui("signup_filled"))
+    log_nodes("signup_filled", nodes)
     nxt = find_node(nodes, "Done", "Next", "Continue", "Sign Up")
     if nxt:
         tap(nxt["cx"], nxt["cy"])
@@ -228,7 +233,8 @@ if edits:
 
 check_alive("main_screen_first")
 snap("main_screen_first")
-dump_ui("main_screen_first")
+nodes = parse_nodes(dump_ui("main_screen_first"))
+log_nodes("main_screen_first", nodes)
 
 # 7. Force-stop and relaunch to catch relaunch crashes
 print("=== Force-stopping and relaunching ===")
@@ -238,7 +244,8 @@ adb("shell", "monkey", "-p", "org.telegram.messenger.beta", "-c", "android.inten
 time.sleep(10)
 check_alive("after_relaunch")
 snap("after_relaunch")
-dump_ui("after_relaunch")
+nodes = parse_nodes(dump_ui("after_relaunch"))
+log_nodes("after_relaunch", nodes)
 PY
 
 adb logcat -d -b crash > /tmp/smoke/logcat_crash.txt || true
