@@ -22,6 +22,18 @@ func (r *Router) registerHelp() {
 	r.register(&tl.HelpGetInviteTextRequest{}, r.helpGetInviteText)
 	r.register(&tl.HelpGetSupportNameRequest{}, r.helpGetSupportName)
 	r.register(&tl.HelpGetAppUpdateRequest{}, r.helpGetAppUpdate)
+	r.register(&tl.HelpGetSupportRequest{}, r.helpGetSupport)
+	r.register(&tl.HelpSetBotUpdatesStatusRequest{}, r.helpBoolOK)
+	r.register(&tl.HelpGetRecentMeUrlsRequest{}, r.helpGetRecentMeUrls)
+	r.register(&tl.HelpAcceptTermsOfServiceRequest{}, r.helpBoolOK)
+	r.register(&tl.HelpGetDeepLinkInfoRequest{}, r.helpGetDeepLinkInfo)
+	r.register(&tl.HelpSaveAppLogRequest{}, r.helpBoolOK)
+	r.register(&tl.HelpGetPassportConfigRequest{}, r.helpGetPassportConfig)
+	r.register(&tl.HelpGetUserInfoRequest{}, r.helpGetUserInfo)
+	r.register(&tl.HelpEditUserInfoRequest{}, r.helpGetUserInfo)
+	r.register(&tl.HelpHidePromoDataRequest{}, r.helpBoolOK)
+	r.register(&tl.HelpDismissSuggestionRequest{}, r.helpBoolOK)
+	r.register(&tl.HelpGetPremiumPromoRequest{}, r.helpGetPremiumPromo)
 }
 
 func (r *Router) helpGetConfig(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
@@ -145,4 +157,36 @@ func (r *Router) helpGetSupportName(_ context.Context, _ *session.SessionContext
 
 func (r *Router) helpGetAppUpdate(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
 	return &tl.HelpNoAppUpdate{}, nil
+}
+
+func (r *Router) helpBoolOK(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) helpGetSupport(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	u, _ := r.store.GetUserByID(ctx, 777000)
+	return &tl.HelpSupport{
+		PhoneNumber: "42777",
+		User:        r.userToTL(ctx, u, sc.UserID),
+	}, nil
+}
+
+func (r *Router) helpGetRecentMeUrls(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	return &tl.HelpRecentMeUrls{}, nil
+}
+
+func (r *Router) helpGetDeepLinkInfo(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	return &tl.HelpDeepLinkInfoEmpty{}, nil
+}
+
+func (r *Router) helpGetPassportConfig(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	return &tl.HelpPassportConfigNotModified{}, nil
+}
+
+func (r *Router) helpGetUserInfo(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	return &tl.HelpUserInfoEmpty{}, nil
+}
+
+func (r *Router) helpGetPremiumPromo(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	return &tl.HelpPremiumPromo{StatusText: "margeleT Self-Hosted Premium"}, nil
 }

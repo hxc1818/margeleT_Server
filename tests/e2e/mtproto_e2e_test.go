@@ -699,4 +699,79 @@ func TestMTProtoEndToEnd(t *testing.T) {
 	if len(grpHist.Messages) != 1 || grpHist.Messages[0].(*tl.Message).Message != "Welcome to group!" {
 		t.Fatalf("unexpected group history: %+v", grpHist.Messages)
 	}
+
+	// 8. Stage A: Channels, posting, join, channel difference, stories, stickers, communities
+	chUpdObj, err := cliA.Invoke(&tl.ChannelsCreateChannelRequest{
+		Broadcast: true,
+		Title:     "MargeleT News",
+		About:     "Official Layer 237 test channel",
+	})
+	if err != nil {
+		t.Fatalf("createChannel: %v", err)
+	}
+	ch := chUpdObj.(*tl.Updates).Chats[0].(*tl.Channel)
+	inCh := &tl.InputChannel{ChannelId: ch.Id, AccessHash: *ch.AccessHash}
+	if _, err := cliA.Invoke(&tl.ChannelsUpdateUsernameRequest{Channel: inCh, Username: "margeletnews"}); err != nil {
+		t.Fatalf("channels.updateUsername: %v", err)
+	}
+	if _, err := cliB.Invoke(&tl.ChannelsJoinChannelRequest{Channel: inCh}); err != nil {
+		t.Fatalf("channels.joinChannel: %v", err)
+	}
+	if _, err := cliA.Invoke(&tl.MessagesSendMessageRequest{
+		Peer:     &tl.InputPeerChannel{ChannelId: ch.Id, AccessHash: *ch.AccessHash},
+		Message:  "Channel Broadcast #1",
+		RandomId: 10004,
+	}); err != nil {
+		t.Fatalf("send channel message: %v", err)
+	}
+	chDiffObj, err := cliB.Invoke(&tl.UpdatesGetChannelDifferenceRequest{
+		Channel: inCh,
+		Filter:  &tl.ChannelMessagesFilterEmpty{},
+		Pts:     1,
+		Limit:   20,
+	})
+	if err != nil {
+		t.Fatalf("getChannelDifference: %v", err)
+	}
+	chDiff := chDiffObj.(*tl.UpdatesChannelDifference)
+	if len(chDiff.NewMessages) != 1 || chDiff.NewMessages[0].(*tl.Message).Message != "Channel Broadcast #1" {
+		t.Fatalf("unexpected channel difference: %+v", chDiff.NewMessages)
+	}
+
+	// Stories
+	if _, err := cliA.Invoke(&tl.StoriesSendStoryRequest{
+		Peer:     &tl.InputPeerSelf{},
+		Media:    &tl.InputMediaEmpty{},
+		Caption:  tl.Ptr("First Layer 237 Story!"),
+		RandomId: 10005,
+	}); err != nil {
+		t.Fatalf("stories.sendStory: %v", err)
+	}
+	allStObj, err := cliA.Invoke(&tl.StoriesGetAllStoriesRequest{})
+	if err != nil {
+		t.Fatalf("stories.getAllStories: %v", err)
+	}
+	allSt := allStObj.(*tl.StoriesAllStories)
+	if len(allSt.PeerStories) != 1 {
+		t.Fatalf("expected 1 peer story, got %d", len(allSt.PeerStories))
+	}
+
+	// Stickers & Communities
+	ssObj, err := cliA.Invoke(&tl.StickersCreateStickerSetRequest{
+		UserId:    &tl.InputUserSelf{},
+		Title:     "Test Pack",
+		ShortName: "test_pack_237",
+	})
+	if err != nil {
+		t.Fatalf("stickers.createStickerSet: %v", err)
+	}
+	if ssObj.(*tl.MessagesStickerSet).Set.(*tl.StickerSet).ShortName != "test_pack_237" {
+		t.Fatalf("unexpected stickerset")
+	}
+	if _, err := cliA.Invoke(&tl.CommunitiesCreateRequest{
+		Title: "Test Community",
+		Peer:  &tl.InputPeerSelf{},
+	}); err != nil {
+		t.Fatalf("communities.create: %v", err)
+	}
 }

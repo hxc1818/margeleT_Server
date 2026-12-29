@@ -6,6 +6,21 @@ import (
 	"github.com/hxc1818/margeleT_Server/pkg/tl"
 )
 
+// sessionHandledRootMethods lists the 11 generic {X:Type} invoke wrappers handled directly in pkg/mtproto/session.
+var sessionHandledRootMethods = map[string]bool{
+	"invokeAfterMsg":                true,
+	"invokeAfterMsgs":               true,
+	"initConnection":                true,
+	"invokeWithLayer":               true,
+	"invokeWithoutUpdates":          true,
+	"invokeWithMessagesRange":       true,
+	"invokeWithTakeout":             true,
+	"invokeWithBusinessConnection":  true,
+	"invokeWithGooglePlayIntegrity": true,
+	"invokeWithApnsSecret":          true,
+	"invokeWithReCaptcha":           true,
+}
+
 // CoverageReport summarizes implemented RPC handlers against Layer 237 api.tl.
 type CoverageReport struct {
 	Implemented int
@@ -26,7 +41,7 @@ func (r *Router) Coverage() CoverageReport {
 		}
 		pair := rep.ByNamespace[ns]
 		pair[1]++
-		if _, ok := r.handlers[m.ID]; ok {
+		if _, ok := r.handlers[m.ID]; ok || sessionHandledRootMethods[m.Name] {
 			rep.Implemented++
 			pair[0]++
 		}

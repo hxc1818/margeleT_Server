@@ -82,6 +82,14 @@ func NewRouter(cfg *config.Config, st *store.Store, bs blob.BlobStore, eb *bus.E
 	r.registerMessages()
 	r.registerUpload()
 	r.registerPhotos()
+	r.registerChannels()
+	r.registerStories()
+	r.registerStickers()
+	r.registerChatlists()
+	r.registerCommunities()
+	r.registerEphemeral()
+	r.registerStats()
+	r.registerFeed()
 	return r
 }
 

@@ -86,9 +86,10 @@ func (r *Router) registerMessages() {
 	})
 }
 
-func (r *Router) collectPeersForMessages(ctx context.Context, viewerID int64, msgs []store.MessageRow, extraUsers []int64, extraChats []int64) ([]tl.UserClass, []tl.ChatClass) {
+func (r *Router) collectPeersForMessages(ctx context.Context, viewerID int64, msgs []store.MessageRow, extraUsers []int64, extraChats []int64, extraChannels ...int64) ([]tl.UserClass, []tl.ChatClass) {
 	uSet := map[int64]bool{viewerID: true}
 	cSet := map[int64]bool{}
+	chSet := map[int64]bool{}
 	for _, id := range extraUsers {
 		if id != 0 {
 			uSet[id] = true
@@ -97,6 +98,11 @@ func (r *Router) collectPeersForMessages(ctx context.Context, viewerID int64, ms
 	for _, id := range extraChats {
 		if id != 0 {
 			cSet[id] = true
+		}
+	}
+	for _, id := range extraChannels {
+		if id != 0 {
+			chSet[id] = true
 		}
 	}
 	for _, m := range msgs {
@@ -108,6 +114,8 @@ func (r *Router) collectPeersForMessages(ctx context.Context, viewerID int64, ms
 			uSet[m.PeerID] = true
 		case store.PeerTypeChat:
 			cSet[m.PeerID] = true
+		case store.PeerTypeChannel:
+			chSet[m.PeerID] = true
 		}
 	}
 	uIDs := make([]int64, 0, len(uSet))
@@ -132,6 +140,17 @@ func (r *Router) collectPeersForMessages(ctx context.Context, viewerID int64, ms
 			chats = append(chats, r.chatToTL(c, int32(len(parts))))
 		}
 	}
+	if len(chSet) > 0 {
+		chIDs := make([]int64, 0, len(chSet))
+		for id := range chSet {
+			chIDs = append(chIDs, id)
+		}
+		chRows, _ := r.store.GetChannelsByIDs(ctx, chIDs)
+		for _, ch := range chRows {
+			cnt, _ := r.store.CountChannelParticipants(ctx, ch.ID)
+			chats = append(chats, r.channelToTL(ch, cnt, ch.CreatorID == viewerID))
+		}
+	}
 	return users, chats
 }
 
@@ -146,16 +165,27 @@ func (r *Router) messagesGetDialogs(ctx context.Context, sc *session.SessionCont
 		return nil, &session.RPCError{Code: 500, Message: "INTERNAL_ERROR"}
 	}
 	var topMsgIDs []int32
-	var extraUsers, extraChats []int64
+	var extraUsers, extraChats, extraChans []int64
 	dialogs := make([]tl.DialogClass, 0, len(rows))
+	tlMsgs := make([]tl.MessageClass, 0, len(rows))
 	for _, d := range rows {
-		if d.TopMessageID > 0 {
+		if d.TopMessageID > 0 && d.PeerType != store.PeerTypeChannel {
 			topMsgIDs = append(topMsgIDs, d.TopMessageID)
 		}
 		if d.PeerType == store.PeerTypeUser {
 			extraUsers = append(extraUsers, d.PeerID)
 		} else if d.PeerType == store.PeerTypeChat {
 			extraChats = append(extraChats, d.PeerID)
+		} else if d.PeerType == store.PeerTypeChannel {
+			extraChans = append(extraChans, d.PeerID)
+			if d.TopMessageID > 0 {
+				ch, _ := r.store.GetChannel(ctx, d.PeerID)
+				if chMsgs, err := r.store.GetChannelMessagesByIDs(ctx, d.PeerID, []int32{d.TopMessageID}); err == nil {
+					for _, cm := range chMsgs {
+						tlMsgs = append(tlMsgs, r.channelMessageToTL(cm, ch))
+					}
+				}
+			}
 		}
 		dialogs = append(dialogs, &tl.Dialog{
 			Pinned:          d.Pinned,
@@ -168,11 +198,10 @@ func (r *Router) messagesGetDialogs(ctx context.Context, sc *session.SessionCont
 		})
 	}
 	msgRows, _ := r.store.GetMessagesByIDs(ctx, uid, topMsgIDs)
-	tlMsgs := make([]tl.MessageClass, 0, len(msgRows))
 	for _, m := range msgRows {
 		tlMsgs = append(tlMsgs, r.messageRowToTL(m))
 	}
-	users, chats := r.collectPeersForMessages(ctx, uid, msgRows, extraUsers, extraChats)
+	users, chats := r.collectPeersForMessages(ctx, uid, msgRows, extraUsers, extraChats, extraChans...)
 	return &tl.MessagesDialogs{
 		Dialogs:  dialogs,
 		Messages: tlMsgs,
@@ -275,6 +304,37 @@ func (r *Router) messagesGetHistory(ctx context.Context, sc *session.SessionCont
 	pt, pid, err := resolveInputPeer(sc, in.Peer)
 	if err != nil {
 		return nil, err
+	}
+	if pt == store.PeerTypeChannel {
+		ch, err := r.store.GetChannel(ctx, pid)
+		if err != nil || ch == nil {
+			return nil, &session.RPCError{Code: 400, Message: "CHANNEL_INVALID"}
+		}
+		chMsgs, err := r.store.GetChannelHistory(ctx, pid, in.OffsetId, in.Limit, in.MaxId, in.MinId)
+		if err != nil {
+			return nil, &session.RPCError{Code: 500, Message: "INTERNAL_ERROR"}
+		}
+		tlMsgs := make([]tl.MessageClass, 0, len(chMsgs))
+		uIDs := []int64{uid}
+		for _, m := range chMsgs {
+			tlMsgs = append(tlMsgs, r.channelMessageToTL(m, ch))
+			if m.FromID != 0 {
+				uIDs = append(uIDs, m.FromID)
+			}
+		}
+		uRows, _ := r.store.GetUsersByIDs(ctx, uIDs)
+		users := make([]tl.UserClass, 0, len(uRows))
+		for _, u := range uRows {
+			users = append(users, r.userToTL(ctx, u, uid))
+		}
+		cnt, _ := r.store.CountChannelParticipants(ctx, pid)
+		return &tl.MessagesChannelMessages{
+			Pts:      ch.PTS,
+			Count:    int32(len(tlMsgs)),
+			Messages: tlMsgs,
+			Chats:    []tl.ChatClass{r.channelToTL(ch, cnt, ch.CreatorID == uid)},
+			Users:    users,
+		}, nil
 	}
 	rows, err := r.store.GetHistory(ctx, uid, pt, pid, in.OffsetId, in.AddOffset, in.Limit, in.MaxId, in.MinId)
 	if err != nil {
@@ -434,6 +494,51 @@ func (r *Router) deliverMessage(
 			},
 			Users: []tl.UserClass{r.userToTL(ctx, senderRow, uid)},
 			Chats: []tl.ChatClass{chatTL},
+			Date:  now,
+		}, nil
+	}
+
+	if pt == store.PeerTypeChannel {
+		ch, err := r.store.GetChannel(ctx, pid)
+		if err != nil || ch == nil {
+			return nil, &session.RPCError{Code: 400, Message: "CHANNEL_INVALID"}
+		}
+		cm, pts, memberIDs, err := r.store.SendChannelMessage(ctx, pid, uid, text, mediaType, mediaJSON, nil, replyToMsgID, 0,
+			func(msg store.ChannelMessageRow, p int32) ([]byte, error) {
+				return tl.Marshal(&tl.UpdateNewChannelMessage{
+					Message:  r.channelMessageToTL(msg, ch),
+					Pts:      p,
+					PtsCount: 1,
+				})
+			})
+		if err != nil {
+			return nil, &session.RPCError{Code: 500, Message: "SEND_CHANNEL_MESSAGE_FAILED"}
+		}
+		senderRow, _ := r.store.GetUserByID(ctx, uid)
+		cnt, _ := r.store.CountChannelParticipants(ctx, pid)
+		tlMsg := r.channelMessageToTL(cm, ch)
+		updNew := &tl.UpdateNewChannelMessage{Message: tlMsg, Pts: pts, PtsCount: 1}
+		if r.bus != nil {
+			for _, memberID := range memberIDs {
+				excl := int64(0)
+				if memberID == uid {
+					excl = sc.AuthKeyID
+				}
+				r.bus.PublishToUser(memberID, excl, &tl.Updates{
+					Updates: []tl.UpdateClass{updNew},
+					Chats:   []tl.ChatClass{r.channelToTL(ch, cnt, ch.CreatorID == memberID)},
+					Users:   []tl.UserClass{r.userToTL(ctx, senderRow, memberID)},
+					Date:    now,
+				})
+			}
+		}
+		return &tl.Updates{
+			Updates: []tl.UpdateClass{
+				&tl.UpdateMessageID{Id: cm.MsgID, RandomId: randomID},
+				updNew,
+			},
+			Chats: []tl.ChatClass{r.channelToTL(ch, cnt, ch.CreatorID == uid)},
+			Users: []tl.UserClass{r.userToTL(ctx, senderRow, uid)},
 			Date:  now,
 		}, nil
 	}

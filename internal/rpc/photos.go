@@ -15,6 +15,7 @@ func (r *Router) registerPhotos() {
 	r.register(&tl.PhotosUpdateProfilePhotoRequest{}, r.photosUpdateProfilePhoto)
 	r.register(&tl.PhotosDeletePhotosRequest{}, r.photosDeletePhotos)
 	r.register(&tl.PhotosGetUserPhotosRequest{}, r.photosGetUserPhotos)
+	r.register(&tl.PhotosUploadContactProfilePhotoRequest{}, r.photosUploadContactProfilePhoto)
 }
 
 func (r *Router) assembleInputFile(ctx context.Context, authKeyID, ownerID int64, input tl.InputFileClass, kind, mime string) (*store.FileRow, error) {
@@ -168,4 +169,25 @@ func (r *Router) photosGetUserPhotos(ctx context.Context, sc *session.SessionCon
 		Photos: photos,
 		Users:  users,
 	}, nil
+}
+
+func (r *Router) photosUploadContactProfilePhoto(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.PhotosUploadContactProfilePhotoRequest)
+	targetID, _ := resolveInputUserID(sc, in.UserId)
+	var photoObj tl.PhotoClass = &tl.PhotoEmpty{Id: 0}
+	if in.File != nil {
+		if fRow, err := r.assembleInputFile(ctx, sc.AuthKeyID, uid, in.File, "photo", "image/jpeg"); err == nil {
+			photoObj = fileRowToPhoto(fRow)
+		}
+	}
+	u, _ := r.store.GetUserByID(ctx, targetID)
+	var users []tl.UserClass
+	if u != nil {
+		users = append(users, r.userToTL(ctx, u, uid))
+	}
+	return &tl.PhotosPhoto{Photo: photoObj, Users: users}, nil
 }

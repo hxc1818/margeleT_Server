@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"context"
+	"time"
 
 	"github.com/hxc1818/margeleT_Server/pkg/mtproto/session"
 	"github.com/hxc1818/margeleT_Server/pkg/tl"
@@ -10,6 +11,11 @@ import (
 func (r *Router) registerUsers() {
 	r.register(&tl.UsersGetUsersRequest{}, r.usersGetUsers)
 	r.register(&tl.UsersGetFullUserRequest{}, r.usersGetFullUser)
+	r.register(&tl.UsersSetSecureValueErrorsRequest{}, r.usersSetSecureValueErrors)
+	r.register(&tl.UsersGetRequirementsToContactRequest{}, r.usersGetRequirementsToContact)
+	r.register(&tl.UsersGetSavedMusicRequest{}, r.usersGetSavedMusic)
+	r.register(&tl.UsersGetSavedMusicByIDRequest{}, r.usersGetSavedMusic)
+	r.register(&tl.UsersSuggestBirthdayRequest{}, r.usersSuggestBirthday)
 }
 
 func (r *Router) usersGetUsers(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -82,4 +88,37 @@ func (r *Router) usersGetFullUser(ctx context.Context, sc *session.SessionContex
 		},
 		Users: []tl.UserClass{r.userToTL(ctx, u, uid)},
 	}, nil
+}
+
+func (r *Router) usersSetSecureValueErrors(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) usersGetRequirementsToContact(_ context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	in := req.(*tl.UsersGetRequirementsToContactRequest)
+	out := make([]tl.RequirementToContactClass, len(in.Id))
+	for i := range in.Id {
+		out[i] = &tl.RequirementToContactEmpty{}
+	}
+	return &tl.VectorObject[tl.RequirementToContactClass]{Items: out}, nil
+}
+
+func (r *Router) usersGetSavedMusic(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	return &tl.UsersSavedMusicNotModified{}, nil
+}
+
+func (r *Router) usersSuggestBirthday(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	return &tl.Updates{Date: int32(time.Now().Unix())}, nil
 }

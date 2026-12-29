@@ -30,6 +30,22 @@ func (r *Router) registerAuth() {
 	r.register(&tl.AuthBindTempAuthKeyRequest{}, r.authBindTempAuthKey)
 	r.register(&tl.AuthExportAuthorizationRequest{}, r.authExportAuthorization)
 	r.register(&tl.AuthImportAuthorizationRequest{}, r.authImportAuthorization)
+	r.register(&tl.AuthImportBotAuthorizationRequest{}, r.authImportBotAuthorization)
+	r.register(&tl.AuthRequestPasswordRecoveryRequest{}, r.authRequestPasswordRecovery)
+	r.register(&tl.AuthRecoverPasswordRequest{}, r.authRecoverPassword)
+	r.register(&tl.AuthDropTempAuthKeysRequest{}, r.authBoolOK)
+	r.register(&tl.AuthCheckRecoveryPasswordRequest{}, r.authBoolOK)
+	r.register(&tl.AuthImportWebTokenAuthorizationRequest{}, r.authUnsupported)
+	r.register(&tl.AuthRequestFirebaseSmsRequest{}, r.authBoolOK)
+	r.register(&tl.AuthResetLoginEmailRequest{}, r.authResetLoginEmail)
+	r.register(&tl.AuthReportMissingCodeRequest{}, r.authBoolOK)
+	r.register(&tl.AuthCheckPaidAuthRequest{}, r.authCheckPaidAuth)
+	r.register(&tl.AuthInitPasskeyLoginRequest{}, r.authInitPasskeyLogin)
+	r.register(&tl.AuthFinishPasskeyLoginRequest{}, r.authUnsupported)
+	r.register(&tl.AuthCancelWebTokenAuthorizationRequest{}, r.authBoolOK)
+	r.register(&tl.AuthInitFirebasePnvLoginRequest{}, r.authInitFirebasePnvLogin)
+	r.register(&tl.AuthFinishFirebasePnvLoginRequest{}, r.authUnsupported)
+	r.register(&tl.AuthFirebasePnvSignUpRequest{}, r.authUnsupported)
 }
 
 func normalizePhone(p string) string {
@@ -333,4 +349,63 @@ func (r *Router) authImportAuthorization(ctx context.Context, sc *session.Sessio
 	return &tl.AuthAuthorization{
 		User: r.userToTL(ctx, u, u.ID),
 	}, nil
+}
+
+func (r *Router) authBoolOK(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) authUnsupported(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	return nil, &session.RPCError{Code: 400, Message: "AUTH_TOKEN_INVALID"}
+}
+
+func (r *Router) authImportBotAuthorization(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	in := req.(*tl.AuthImportBotAuthorizationRequest)
+	var botUserID int64
+	if err := r.store.QueryBotByToken(ctx, in.BotAuthToken, &botUserID); err != nil || botUserID == 0 {
+		return nil, &session.RPCError{Code: 400, Message: "ACCESS_TOKEN_INVALID"}
+	}
+	u, err := r.store.GetUserByID(ctx, botUserID)
+	if err != nil || u == nil {
+		return nil, &session.RPCError{Code: 400, Message: "ACCESS_TOKEN_INVALID"}
+	}
+	_ = r.store.BindAuthKeyUser(ctx, sc.AuthKeyID, u.ID)
+	if sc.SetUserID != nil {
+		sc.SetUserID(u.ID)
+	}
+	return &tl.AuthAuthorization{User: r.userToTL(ctx, u, u.ID)}, nil
+}
+
+func (r *Router) authRequestPasswordRecovery(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	return &tl.AuthPasswordRecovery{EmailPattern: "n***@local"}, nil
+}
+
+func (r *Router) authRecoverPassword(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	u, _ := r.store.GetUserByID(ctx, uid)
+	return &tl.AuthAuthorization{User: r.userToTL(ctx, u, uid)}, nil
+}
+
+func (r *Router) authResetLoginEmail(_ context.Context, _ *session.SessionContext, req tl.Function) (tl.Object, error) {
+	in := req.(*tl.AuthResetLoginEmailRequest)
+	return &tl.AuthSentCode{Type: &tl.AuthSentCodeTypeSms{Length: 5}, PhoneCodeHash: in.PhoneCodeHash}, nil
+}
+
+func (r *Router) authCheckPaidAuth(_ context.Context, _ *session.SessionContext, req tl.Function) (tl.Object, error) {
+	in := req.(*tl.AuthCheckPaidAuthRequest)
+	return &tl.AuthSentCode{Type: &tl.AuthSentCodeTypeSms{Length: 5}, PhoneCodeHash: in.PhoneCodeHash}, nil
+}
+
+func (r *Router) authInitPasskeyLogin(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	return &tl.AuthPasskeyLoginOptions{Options: &tl.DataJSON{Data: `{"challenge":"` + randomHex(16) + `"}`}}, nil
+}
+
+func (r *Router) authInitFirebasePnvLogin(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	return &tl.AuthFirebasePnvIntent{Nonce: randomHex(16), DigitalCredentialPayload: "{}"}, nil
 }

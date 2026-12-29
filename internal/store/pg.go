@@ -8,6 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/hxc1818/margeleT_Server/pkg/mtproto/session"
@@ -55,14 +58,29 @@ func (s *Store) Close() {
 	}
 }
 
-// Migrate executes embedded SQL schema migrations idempotently.
+// Migrate executes all embedded SQL schema migrations in sorted filename order.
 func (s *Store) Migrate(ctx context.Context) error {
-	sqlBytes, err := migrationsFS.ReadFile("migrations/0001_core.sql")
+	entries, err := fs.ReadDir(migrationsFS, "migrations")
 	if err != nil {
 		return err
 	}
-	_, err = s.pool.Exec(ctx, string(sqlBytes))
-	return err
+	var files []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+			files = append(files, e.Name())
+		}
+	}
+	sort.Strings(files)
+	for _, name := range files {
+		sqlBytes, err := migrationsFS.ReadFile("migrations/" + name)
+		if err != nil {
+			return fmt.Errorf("read migration %s: %w", name, err)
+		}
+		if _, err := s.pool.Exec(ctx, string(sqlBytes)); err != nil {
+			return fmt.Errorf("exec migration %s: %w", name, err)
+		}
+	}
+	return nil
 }
 
 // SaveAuthKey implements handshake.AuthKeyStore.

@@ -14,6 +14,10 @@ func (r *Router) registerUpload() {
 	r.register(&tl.UploadSaveBigFilePartRequest{}, r.uploadSaveBigFilePart)
 	r.register(&tl.UploadGetFileRequest{}, r.uploadGetFile)
 	r.register(&tl.UploadGetWebFileRequest{}, r.uploadGetWebFile)
+	r.register(&tl.UploadGetCdnFileRequest{}, r.uploadGetCdnFile)
+	r.register(&tl.UploadReuploadCdnFileRequest{}, r.uploadEmptyHashes)
+	r.register(&tl.UploadGetCdnFileHashesRequest{}, r.uploadEmptyHashes)
+	r.register(&tl.UploadGetFileHashesRequest{}, r.uploadEmptyHashes)
 }
 
 func (r *Router) uploadSaveFilePart(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -106,6 +110,20 @@ func (r *Router) uploadGetWebFile(_ context.Context, sc *session.SessionContext,
 		return nil, err
 	}
 	return nil, &session.RPCError{Code: 400, Message: "WEBFILE_NOT_AVAILABLE"}
+}
+
+func (r *Router) uploadGetCdnFile(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	return &tl.UploadCdnFile{}, nil
+}
+
+func (r *Router) uploadEmptyHashes(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	return &tl.VectorObject[tl.FileHashClass]{}, nil
 }
 
 func mimeToStorageFileType(mime string) tl.StorageFileTypeClass {

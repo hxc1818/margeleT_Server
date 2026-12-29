@@ -69,6 +69,80 @@ func (r *Router) chatToTL(c *store.ChatRow, count int32) tl.ChatClass {
 	}
 }
 
+func (r *Router) channelToTL(c *store.ChannelRow, count int32, isCreator bool) tl.ChatClass {
+	if c == nil {
+		return &tl.ChatEmpty{Id: 0}
+	}
+	var adminRights tl.ChatAdminRightsClass
+	if isCreator {
+		adminRights = &tl.ChatAdminRights{
+			ChangeInfo: true, PostMessages: true, EditMessages: true, DeleteMessages: true,
+			BanUsers: true, InviteUsers: true, PinMessages: true, AddAdmins: true,
+			ManageCall: true, Other: true, ManageTopics: true, PostStories: true,
+			EditStories: true, DeleteStories: true,
+		}
+	}
+	return &tl.Channel{
+		Creator:            isCreator,
+		Broadcast:          c.Broadcast,
+		Megagroup:          c.Megagroup,
+		Gigagroup:          c.Gigagroup,
+		Forum:              c.Forum,
+		Signatures:         c.Signatures,
+		SlowmodeEnabled:    c.SlowmodeSeconds > 0,
+		Noforwards:         c.NoForwards,
+		JoinToSend:         c.JoinToSend,
+		JoinRequest:        c.JoinRequest,
+		Autotranslation:    false,
+		Id:                 c.ID,
+		AccessHash:         tl.Ptr(c.AccessHash),
+		Title:              c.Title,
+		Username:           c.Username,
+		Photo:              &tl.ChatPhotoEmpty{},
+		Date:               int32(c.Date.Unix()),
+		AdminRights:        adminRights,
+		ParticipantsCount:  tl.Ptr(count),
+		SendPaidMessagesStars: tl.Ptr(c.PaidMessagesStars),
+	}
+}
+
+func resolveInputChannelID(ch tl.InputChannelClass) (int64, error) {
+	switch v := ch.(type) {
+	case *tl.InputChannel:
+		return v.ChannelId, nil
+	case *tl.InputChannelFromMessage:
+		return v.ChannelId, nil
+	default:
+		return 0, &session.RPCError{Code: 400, Message: "CHANNEL_INVALID"}
+	}
+}
+
+func (r *Router) channelMessageToTL(m store.ChannelMessageRow, ch *store.ChannelRow) tl.MessageClass {
+	var fromID tl.PeerClass
+	if m.FromID != 0 {
+		fromID = &tl.PeerUser{UserId: m.FromID}
+	} else {
+		fromID = &tl.PeerChannel{ChannelId: m.ChannelID}
+	}
+	var replyTo tl.MessageReplyHeaderClass
+	if m.ReplyToMsgID > 0 {
+		replyTo = &tl.MessageReplyHeader{ReplyToMsgId: tl.Ptr(m.ReplyToMsgID)}
+	}
+	isPost := ch != nil && ch.Broadcast
+	return &tl.Message{
+		Post:     isPost,
+		Pinned:   m.Pinned,
+		Id:       m.MsgID,
+		FromId:   fromID,
+		PeerId:   &tl.PeerChannel{ChannelId: m.ChannelID},
+		ReplyTo:  replyTo,
+		Date:     int32(m.Date.Unix()),
+		Message:  m.Message,
+		Views:    tl.Ptr(m.Views),
+		Forwards: tl.Ptr(m.Forwards),
+	}
+}
+
 func peerToTL(peerType int16, peerID int64) tl.PeerClass {
 	switch peerType {
 	case store.PeerTypeChat:

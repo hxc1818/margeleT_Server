@@ -11,6 +11,7 @@ import (
 func (r *Router) registerUpdates() {
 	r.register(&tl.UpdatesGetStateRequest{}, r.updatesGetState)
 	r.register(&tl.UpdatesGetDifferenceRequest{}, r.updatesGetDifference)
+	r.register(&tl.UpdatesGetChannelDifferenceRequest{}, r.updatesGetChannelDifference)
 }
 
 func (r *Router) updatesGetState(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
@@ -115,5 +116,79 @@ func (r *Router) updatesGetDifference(ctx context.Context, sc *session.SessionCo
 			Date: now,
 			Seq:  u.Seq,
 		},
+	}, nil
+}
+
+func (r *Router) updatesGetChannelDifference(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.UpdatesGetChannelDifferenceRequest)
+	chID, err := resolveInputChannelID(in.Channel)
+	if err != nil {
+		return nil, err
+	}
+	ch, err := r.store.GetChannel(ctx, chID)
+	if err != nil || ch == nil {
+		return nil, &session.RPCError{Code: 400, Message: "CHANNEL_INVALID"}
+	}
+	limit := int(in.Limit)
+	if limit <= 0 || limit > 100 {
+		limit = 100
+	}
+	rawUpdates, lastPTS, err := r.store.GetChannelPTSDifference(ctx, chID, in.Pts, limit)
+	if err != nil {
+		return nil, &session.RPCError{Code: 500, Message: "INTERNAL_ERROR"}
+	}
+	if len(rawUpdates) == 0 {
+		return &tl.UpdatesChannelDifferenceEmpty{
+			Final:   true,
+			Pts:     ch.PTS,
+			Timeout: tl.Ptr(int32(30)),
+		}, nil
+	}
+
+	var newMessages []tl.MessageClass
+	var otherUpdates []tl.UpdateClass
+	uSet := map[int64]bool{uid: true}
+
+	for _, b := range rawUpdates {
+		obj, err := tl.Unmarshal(b)
+		if err != nil {
+			continue
+		}
+		switch upd := obj.(type) {
+		case *tl.UpdateNewChannelMessage:
+			newMessages = append(newMessages, upd.Message)
+			if m, ok := upd.Message.(*tl.Message); ok {
+				if pu, ok := m.FromId.(*tl.PeerUser); ok {
+					uSet[pu.UserId] = true
+				}
+			}
+		case tl.UpdateClass:
+			otherUpdates = append(otherUpdates, upd)
+		}
+	}
+
+	uIDs := make([]int64, 0, len(uSet))
+	for id := range uSet {
+		uIDs = append(uIDs, id)
+	}
+	uRows, _ := r.store.GetUsersByIDs(ctx, uIDs)
+	users := make([]tl.UserClass, 0, len(uRows))
+	for _, u := range uRows {
+		users = append(users, r.userToTL(ctx, u, uid))
+	}
+
+	partCount, _ := r.store.CountChannelParticipants(ctx, chID)
+	return &tl.UpdatesChannelDifference{
+		Final:        true,
+		Pts:          lastPTS,
+		Timeout:      tl.Ptr(int32(30)),
+		NewMessages:  newMessages,
+		OtherUpdates: otherUpdates,
+		Chats:        []tl.ChatClass{r.channelToTL(ch, partCount, false)},
+		Users:        users,
 	}, nil
 }

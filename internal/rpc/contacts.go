@@ -15,15 +15,32 @@ func (r *Router) registerContacts() {
 	r.register(&tl.ContactsGetContactIDsRequest{}, r.contactsGetContactIDs)
 	r.register(&tl.ContactsImportContactsRequest{}, r.contactsImportContacts)
 	r.register(&tl.ContactsDeleteContactsRequest{}, r.contactsDeleteContacts)
+	r.register(&tl.ContactsDeleteByPhonesRequest{}, r.contactsBoolOK)
 	r.register(&tl.ContactsAddContactRequest{}, r.contactsAddContact)
+	r.register(&tl.ContactsAcceptContactRequest{}, r.contactsAcceptContact)
 	r.register(&tl.ContactsResolveUsernameRequest{}, r.contactsResolveUsername)
 	r.register(&tl.ContactsResolvePhoneRequest{}, r.contactsResolvePhone)
 	r.register(&tl.ContactsSearchRequest{}, r.contactsSearch)
 	r.register(&tl.ContactsGetTopPeersRequest{}, r.contactsGetTopPeers)
+	r.register(&tl.ContactsResetTopPeerRatingRequest{}, r.contactsBoolOK)
+	r.register(&tl.ContactsResetSavedRequest{}, r.contactsBoolOK)
+	r.register(&tl.ContactsGetSavedRequest{}, r.contactsGetSaved)
+	r.register(&tl.ContactsToggleTopPeersRequest{}, r.contactsBoolOK)
 	r.register(&tl.ContactsGetStatusesRequest{}, r.contactsGetStatuses)
 	r.register(&tl.ContactsGetBlockedRequest{}, r.contactsGetBlocked)
 	r.register(&tl.ContactsBlockRequest{}, r.contactsBlock)
 	r.register(&tl.ContactsUnblockRequest{}, r.contactsUnblock)
+	r.register(&tl.ContactsSetBlockedRequest{}, r.contactsBoolOK)
+	r.register(&tl.ContactsGetLocatedRequest{}, r.contactsEmptyUpdates)
+	r.register(&tl.ContactsBlockFromRepliesRequest{}, r.contactsEmptyUpdates)
+	r.register(&tl.ContactsExportContactTokenRequest{}, r.contactsExportContactToken)
+	r.register(&tl.ContactsImportContactTokenRequest{}, r.contactsImportContactToken)
+	r.register(&tl.ContactsEditCloseFriendsRequest{}, r.contactsBoolOK)
+	r.register(&tl.ContactsGetBirthdaysRequest{}, r.contactsGetBirthdays)
+	r.register(&tl.ContactsGetSponsoredPeersRequest{}, r.contactsGetSponsoredPeers)
+	r.register(&tl.ContactsUpdateContactNoteRequest{}, r.contactsBoolOK)
+	r.register(&tl.ContactsExportNoPaidMessagesTokenRequest{}, r.contactsExportNoPaidMessagesToken)
+	r.register(&tl.ContactsImportNoPaidMessagesTokenRequest{}, r.contactsImportNoPaidMessagesToken)
 }
 
 func (r *Router) contactsGetContacts(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
@@ -167,13 +184,21 @@ func (r *Router) contactsResolveUsername(ctx context.Context, sc *session.Sessio
 		return nil, &session.RPCError{Code: 400, Message: "USERNAME_INVALID"}
 	}
 	u, err := r.store.GetUserByUsername(ctx, uname)
-	if err != nil || u == nil {
-		return nil, &session.RPCError{Code: 400, Message: "USERNAME_NOT_OCCUPIED"}
+	if err == nil && u != nil {
+		return &tl.ContactsResolvedPeer{
+			Peer:  &tl.PeerUser{UserId: u.ID},
+			Users: []tl.UserClass{r.userToTL(ctx, u, uid)},
+		}, nil
 	}
-	return &tl.ContactsResolvedPeer{
-		Peer:  &tl.PeerUser{UserId: u.ID},
-		Users: []tl.UserClass{r.userToTL(ctx, u, uid)},
-	}, nil
+	ch, err := r.store.GetChannelByUsername(ctx, uname)
+	if err == nil && ch != nil {
+		cnt, _ := r.store.CountChannelParticipants(ctx, ch.ID)
+		return &tl.ContactsResolvedPeer{
+			Peer:  &tl.PeerChannel{ChannelId: ch.ID},
+			Chats: []tl.ChatClass{r.channelToTL(ch, cnt, ch.CreatorID == uid)},
+		}, nil
+	}
+	return nil, &session.RPCError{Code: 400, Message: "USERNAME_NOT_OCCUPIED"}
 }
 
 func (r *Router) contactsResolvePhone(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -298,4 +323,94 @@ func (r *Router) contactsUnblock(ctx context.Context, sc *session.SessionContext
 	}
 	_ = r.store.SetBlocked(ctx, uid, targetID, false)
 	return tl.FromBool(true), nil
+}
+
+func (r *Router) contactsBoolOK(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) contactsEmptyUpdates(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	return &tl.Updates{Date: int32(time.Now().Unix())}, nil
+}
+
+func (r *Router) contactsAcceptContact(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.ContactsAcceptContactRequest)
+	targetID, _ := resolveInputUserID(sc, in.Id)
+	u, _ := r.store.GetUserByID(ctx, targetID)
+	var users []tl.UserClass
+	if u != nil {
+		_ = r.store.UpsertContact(ctx, store.ContactRow{OwnerID: uid, ContactUserID: u.ID, FirstName: u.FirstName, LastName: u.LastName})
+		users = append(users, r.userToTL(ctx, u, uid))
+	}
+	return &tl.Updates{Users: users, Date: int32(time.Now().Unix())}, nil
+}
+
+func (r *Router) contactsGetSaved(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	return &tl.VectorObject[tl.SavedContactClass]{}, nil
+}
+
+func (r *Router) contactsExportContactToken(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	return &tl.ExportedContactToken{
+		Url:     "https://t.me/contact/" + randomHex(8),
+		Expires: int32(time.Now().Unix()) + 86400,
+	}, func() error { _ = uid; return nil }()
+}
+
+func (r *Router) contactsImportContactToken(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	u, _ := r.store.GetUserByID(ctx, uid)
+	return r.userToTL(ctx, u, uid), nil
+}
+
+func (r *Router) contactsGetBirthdays(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	return &tl.ContactsContactBirthdays{}, nil
+}
+
+func (r *Router) contactsGetSponsoredPeers(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	return &tl.ContactsSponsoredPeers{}, nil
+}
+
+func (r *Router) contactsExportNoPaidMessagesToken(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	tok := randomHex(8)
+	return &tl.ExportedNoPaidMessagesToken{Token: tok, Url: "https://t.me/m/" + tok}, nil
+}
+
+func (r *Router) contactsImportNoPaidMessagesToken(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.ContactsImportNoPaidMessagesTokenRequest)
+	targetID, _ := resolveInputUserID(sc, in.UserId)
+	u, _ := r.store.GetUserByID(ctx, targetID)
+	return r.userToTL(ctx, u, uid), nil
 }
