@@ -107,7 +107,7 @@ func (r *Router) registerMessagesExt() {
 
 	// Affected* handlers
 	r.register(&tl.MessagesReadMessageContentsRequest{}, r.messagesReadMessageContents)
-	r.register(&tl.MessagesReadMentionsRequest{}, r.messagesEmptyAffectedHistory)
+	r.register(&tl.MessagesReadMentionsRequest{}, r.messagesReadMentions)
 	r.register(&tl.MessagesDeleteSavedHistoryRequest{}, r.messagesEmptyAffectedHistory)
 	r.register(&tl.MessagesDeletePhoneCallHistoryRequest{}, r.messagesDeletePhoneCallHistory)
 
@@ -212,19 +212,40 @@ func (r *Router) messagesEmptyAffectedHistory(_ context.Context, sc *session.Ses
 	return &tl.MessagesAffectedHistory{Pts: 1, PtsCount: 0}, nil
 }
 
-func (r *Router) messagesReadMessageContents(_ context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) messagesReadMessageContents(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
 	in := req.(*tl.MessagesReadMessageContentsRequest)
-	return &tl.MessagesAffectedMessages{Pts: 1, PtsCount: int32(len(in.Id))}, nil
+	cnt, _ := r.store.MarkMessagesFlag(ctx, uid, store.PeerTypeUser, uid, "contents_read", in.Id)
+	if cnt == 0 {
+		cnt = int32(len(in.Id))
+	}
+	return &tl.MessagesAffectedMessages{Pts: 1, PtsCount: cnt}, nil
 }
 
-func (r *Router) messagesDeletePhoneCallHistory(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) messagesReadMentions(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.MessagesAffectedFoundMessages{Pts: 1}, nil
+	in := req.(*tl.MessagesReadMentionsRequest)
+	pt, pid, perr := resolveInputPeer(sc, in.Peer)
+	var cnt int32
+	if perr == nil {
+		cnt, _ = r.store.MarkMessagesFlag(ctx, uid, pt, pid, "mentions_read", nil)
+	}
+	return &tl.MessagesAffectedHistory{Pts: 1, PtsCount: cnt}, nil
+}
+
+func (r *Router) messagesDeletePhoneCallHistory(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	cnt, _ := r.store.DeleteCallHistory(ctx, uid)
+	return &tl.MessagesAffectedFoundMessages{Pts: 1, PtsCount: cnt}, nil
 }
 
 func (r *Router) messagesReceivedMessages(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {

@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -14,7 +15,7 @@ import (
 func (r *Router) registerChannels() {
 	r.register(&tl.ChannelsReadHistoryRequest{}, r.channelsReadHistory)
 	r.register(&tl.ChannelsDeleteMessagesRequest{}, r.channelsDeleteMessages)
-	r.register(&tl.ChannelsReportSpamRequest{}, r.channelsBoolOK)
+	r.register(&tl.ChannelsReportSpamRequest{}, r.channelsReportSpam)
 	r.register(&tl.ChannelsGetMessagesRequest{}, r.channelsGetMessages)
 	r.register(&tl.ChannelsGetParticipantsRequest{}, r.channelsGetParticipants)
 	r.register(&tl.ChannelsGetParticipantRequest{}, r.channelsGetParticipant)
@@ -35,14 +36,14 @@ func (r *Router) registerChannels() {
 	r.register(&tl.ChannelsGetAdminedPublicChannelsRequest{}, r.channelsGetAdminedPublicChannels)
 	r.register(&tl.ChannelsEditBannedRequest{}, r.channelsEditBanned)
 	r.register(&tl.ChannelsGetAdminLogRequest{}, r.channelsGetAdminLog)
-	r.register(&tl.ChannelsSetStickersRequest{}, r.channelsBoolOK)
-	r.register(&tl.ChannelsReadMessageContentsRequest{}, r.channelsBoolOK)
+	r.register(&tl.ChannelsSetStickersRequest{}, r.channelsSetStickers)
+	r.register(&tl.ChannelsReadMessageContentsRequest{}, r.channelsReadMessageContents)
 	r.register(&tl.ChannelsDeleteHistoryRequest{}, r.channelsDeleteHistory)
 	r.register(&tl.ChannelsTogglePreHistoryHiddenRequest{}, r.channelsToggleBoolField("prehistory_hidden = $2"))
 	r.register(&tl.ChannelsGetLeftChannelsRequest{}, r.channelsGetLeftChannels)
 	r.register(&tl.ChannelsGetGroupsForDiscussionRequest{}, r.channelsGetGroupsForDiscussion)
 	r.register(&tl.ChannelsSetDiscussionGroupRequest{}, r.channelsSetDiscussionGroup)
-	r.register(&tl.ChannelsEditLocationRequest{}, r.channelsBoolOK)
+	r.register(&tl.ChannelsEditLocationRequest{}, r.channelsEditLocation)
 	r.register(&tl.ChannelsToggleSlowModeRequest{}, r.channelsToggleSlowMode)
 	r.register(&tl.ChannelsGetInactiveChannelsRequest{}, r.channelsGetInactiveChannels)
 	r.register(&tl.ChannelsConvertToGigagroupRequest{}, r.channelsConvertToGigagroup)
@@ -50,8 +51,8 @@ func (r *Router) registerChannels() {
 	r.register(&tl.ChannelsDeleteParticipantHistoryRequest{}, r.channelsDeleteParticipantHistory)
 	r.register(&tl.ChannelsToggleJoinToSendRequest{}, r.channelsToggleBoolField("join_to_send = $2"))
 	r.register(&tl.ChannelsToggleJoinRequestRequest{}, r.channelsToggleJoinRequest)
-	r.register(&tl.ChannelsReorderUsernamesRequest{}, r.channelsBoolOK)
-	r.register(&tl.ChannelsToggleUsernameRequest{}, r.channelsBoolOK)
+	r.register(&tl.ChannelsReorderUsernamesRequest{}, r.channelsReorderUsernames)
+	r.register(&tl.ChannelsToggleUsernameRequest{}, r.channelsToggleUsername)
 	r.register(&tl.ChannelsDeactivateAllUsernamesRequest{}, r.channelsDeactivateAllUsernames)
 	r.register(&tl.ChannelsToggleForumRequest{}, r.channelsToggleForum)
 	r.register(&tl.ChannelsToggleAntiSpamRequest{}, r.channelsToggleBoolField("antispam = $2"))
@@ -62,7 +63,7 @@ func (r *Router) registerChannels() {
 	r.register(&tl.ChannelsGetChannelRecommendationsRequest{}, r.channelsGetChannelRecommendations)
 	r.register(&tl.ChannelsUpdateEmojiStatusRequest{}, r.channelsUpdateEmojiStatus)
 	r.register(&tl.ChannelsSetBoostsToUnblockRestrictionsRequest{}, r.channelsSetBoosts)
-	r.register(&tl.ChannelsSetEmojiStickersRequest{}, r.channelsBoolOK)
+	r.register(&tl.ChannelsSetEmojiStickersRequest{}, r.channelsSetEmojiStickers)
 	r.register(&tl.ChannelsRestrictSponsoredMessagesRequest{}, r.channelsRestrictSponsored)
 	r.register(&tl.ChannelsSearchPostsRequest{}, r.channelsSearchPosts)
 	r.register(&tl.ChannelsUpdatePaidMessagesPriceRequest{}, r.channelsUpdatePaidMessagesPrice)
@@ -370,7 +371,12 @@ func (r *Router) channelsEditTitle(ctx context.Context, sc *session.SessionConte
 	if err != nil {
 		return nil, err
 	}
+	prevTitle := ""
+	if ch, _ := r.store.GetChannel(ctx, chID); ch != nil {
+		prevTitle = ch.Title
+	}
 	_ = r.store.UpdateChannelField(ctx, chID, "title = $2", in.Title)
+	r.store.LogChannelAdminAction(ctx, chID, uid, "edit_title", map[string]any{"prev": prevTitle, "new": in.Title})
 	return r.channelUpdatesResp(ctx, uid, chID), nil
 }
 
@@ -384,6 +390,23 @@ func (r *Router) channelsEditPhoto(ctx context.Context, sc *session.SessionConte
 	if err != nil {
 		return nil, err
 	}
+	var photoID int64
+	switch p := in.Photo.(type) {
+	case *tl.InputChatUploadedPhoto:
+		if p.File != nil {
+			if fRow, ferr := r.assembleInputFile(ctx, sc.AuthKeyID, uid, p.File, "photo", "image/jpeg"); ferr == nil && fRow != nil {
+				photoID = fRow.ID
+			}
+		}
+	case *tl.InputChatPhoto:
+		if ip, ok := p.Id.(*tl.InputPhoto); ok {
+			photoID = ip.Id
+		}
+	case *tl.InputChatPhotoEmpty:
+		photoID = 0
+	}
+	_ = r.store.UpdateChannelField(ctx, chID, "photo_id = $2", photoID)
+	r.store.LogChannelAdminAction(ctx, chID, uid, "edit_photo", map[string]any{"photo_id": photoID})
 	return r.channelUpdatesResp(ctx, uid, chID), nil
 }
 
@@ -535,11 +558,71 @@ func (r *Router) channelsGetAdminedPublicChannels(ctx context.Context, sc *sessi
 	return &tl.MessagesChats{Chats: chats}, nil
 }
 
-func (r *Router) channelsGetAdminLog(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) channelsGetAdminLog(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.ChannelsAdminLogResults{}, nil
+	in := req.(*tl.ChannelsGetAdminLogRequest)
+	chID, err := resolveInputChannelID(in.Channel)
+	if err != nil {
+		return nil, err
+	}
+	rows, _ := r.store.ListChannelAdminLog(ctx, chID, int(in.Limit))
+	events := make([]tl.ChannelAdminLogEventClass, 0, len(rows))
+	seenUIDs := make(map[int64]bool)
+	var uIDs []int64
+	qLower := strings.ToLower(strings.TrimSpace(in.Q))
+	for _, row := range rows {
+		var details map[string]any
+		_ = json.Unmarshal(row.Details, &details)
+		if qLower != "" && !strings.Contains(strings.ToLower(row.Action), qLower) && !strings.Contains(strings.ToLower(string(row.Details)), qLower) {
+			continue
+		}
+		var act tl.ChannelAdminLogEventActionClass
+		switch row.Action {
+		case "edit_title":
+			prevV, _ := details["prev"].(string)
+			newV, _ := details["new"].(string)
+			act = &tl.ChannelAdminLogEventActionChangeTitle{PrevValue: prevV, NewValue: newV}
+		case "edit_photo":
+			pid, _ := details["photo_id"].(float64)
+			var np tl.PhotoClass = &tl.PhotoEmpty{}
+			if pid > 0 {
+				if f, ferr := r.store.GetFileByID(ctx, int64(pid)); ferr == nil && f != nil {
+					np = fileRowToPhoto(f)
+				}
+			}
+			act = &tl.ChannelAdminLogEventActionChangePhoto{PrevPhoto: &tl.PhotoEmpty{}, NewPhoto: np}
+		default:
+			act = &tl.ChannelAdminLogEventActionChangeAbout{PrevValue: row.Action, NewValue: string(row.Details)}
+		}
+		events = append(events, &tl.ChannelAdminLogEvent{
+			Id:     row.ID,
+			Date:   int32(row.Date.Unix()),
+			UserId: row.UserID,
+			Action: act,
+		})
+		if row.UserID != 0 && !seenUIDs[row.UserID] {
+			seenUIDs[row.UserID] = true
+			uIDs = append(uIDs, row.UserID)
+		}
+	}
+	uRows, _ := r.store.GetUsersByIDs(ctx, uIDs)
+	users := make([]tl.UserClass, 0, len(uRows))
+	for _, u := range uRows {
+		users = append(users, r.userToTL(ctx, u, uid))
+	}
+	var chats []tl.ChatClass
+	if ch, _ := r.store.GetChannel(ctx, chID); ch != nil {
+		cnt, _ := r.store.CountChannelParticipants(ctx, chID)
+		chats = append(chats, r.channelToTL(ch, cnt, ch.CreatorID == uid))
+	}
+	return &tl.ChannelsAdminLogResults{
+		Events: events,
+		Chats:  chats,
+		Users:  users,
+	}, nil
 }
 
 func (r *Router) channelsDeleteHistory(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -552,6 +635,8 @@ func (r *Router) channelsDeleteHistory(ctx context.Context, sc *session.SessionC
 	if err != nil {
 		return nil, err
 	}
+	deleted, _ := r.store.DeleteChannelHistory(ctx, chID, in.MaxId)
+	r.store.LogChannelAdminAction(ctx, chID, uid, "delete_history", map[string]any{"max_id": in.MaxId, "deleted": deleted})
 	return r.channelUpdatesResp(ctx, uid, chID), nil
 }
 
@@ -582,11 +667,19 @@ func (r *Router) channelsToggleBoolField(sqlSet string) HandlerFunc {
 	}
 }
 
-func (r *Router) channelsGetLeftChannels(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) channelsGetLeftChannels(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.MessagesChats{}, nil
+	in := req.(*tl.ChannelsGetLeftChannelsRequest)
+	rows, _ := r.store.ListLeftChannels(ctx, uid, in.Offset)
+	chats := make([]tl.ChatClass, 0, len(rows))
+	for _, c := range rows {
+		cnt, _ := r.store.CountChannelParticipants(ctx, c.ID)
+		chats = append(chats, r.channelToTL(c, cnt, c.CreatorID == uid))
+	}
+	return &tl.MessagesChats{Chats: chats}, nil
 }
 
 func (r *Router) channelsGetGroupsForDiscussion(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
@@ -633,11 +726,20 @@ func (r *Router) channelsToggleSlowMode(ctx context.Context, sc *session.Session
 	return r.channelUpdatesResp(ctx, uid, chID), nil
 }
 
-func (r *Router) channelsGetInactiveChannels(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) channelsGetInactiveChannels(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.MessagesInactiveChats{}, nil
+	rows, _ := r.store.ListInactiveChannels(ctx, uid)
+	chats := make([]tl.ChatClass, 0, len(rows))
+	dates := make([]int32, 0, len(rows))
+	for _, c := range rows {
+		cnt, _ := r.store.CountChannelParticipants(ctx, c.ID)
+		chats = append(chats, r.channelToTL(c, cnt, c.CreatorID == uid))
+		dates = append(dates, int32(c.Date.Unix()))
+	}
+	return &tl.MessagesInactiveChats{Dates: dates, Chats: chats}, nil
 }
 
 func (r *Router) channelsConvertToGigagroup(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -666,11 +768,20 @@ func (r *Router) channelsGetSendAs(ctx context.Context, sc *session.SessionConte
 	}, nil
 }
 
-func (r *Router) channelsDeleteParticipantHistory(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) channelsDeleteParticipantHistory(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.MessagesAffectedHistory{Pts: 1, PtsCount: 0}, nil
+	in := req.(*tl.ChannelsDeleteParticipantHistoryRequest)
+	chID, err := resolveInputChannelID(in.Channel)
+	if err != nil {
+		return nil, err
+	}
+	_, partID, _ := resolveInputPeer(sc, in.Participant)
+	deleted, _ := r.store.DeleteChannelParticipantHistory(ctx, chID, partID)
+	r.store.LogChannelAdminAction(ctx, chID, uid, "delete_participant_history", map[string]any{"participant": partID, "deleted": deleted})
+	return &tl.MessagesAffectedHistory{Pts: deleted + 1, PtsCount: deleted, Offset: 0}, nil
 }
 
 func (r *Router) channelsToggleJoinRequest(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -741,7 +852,120 @@ func (r *Router) channelsToggleViewForumAsMessages(ctx context.Context, sc *sess
 	if err != nil {
 		return nil, err
 	}
+	_ = r.store.UpdateChannelField(ctx, chID, "view_forum_as_messages = $2", tl.IsTrue(in.Enabled))
 	return r.channelUpdatesResp(ctx, uid, chID), nil
+}
+
+func (r *Router) channelsReportSpam(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.ChannelsReportSpamRequest)
+	chID, err := resolveInputChannelID(in.Channel)
+	if err == nil {
+		_, partID, _ := resolveInputPeer(sc, in.Participant)
+		r.store.LogChannelAdminAction(ctx, chID, uid, "report_spam", map[string]any{"participant": partID, "msg_ids": in.Id})
+	}
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) channelsSetStickers(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	in := req.(*tl.ChannelsSetStickersRequest)
+	chID, err := resolveInputChannelID(in.Channel)
+	if err != nil {
+		return nil, err
+	}
+	sid, short := inputStickerSetID(in.Stickerset)
+	if sid == 0 && short != "" {
+		if row, _ := r.store.GetStickerSetByShortName(ctx, short); row != nil {
+			sid = row.ID
+		}
+	}
+	_ = r.store.UpdateChannelField(ctx, chID, "stickerset_id = $2", sid)
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) channelsSetEmojiStickers(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	in := req.(*tl.ChannelsSetEmojiStickersRequest)
+	chID, err := resolveInputChannelID(in.Channel)
+	if err != nil {
+		return nil, err
+	}
+	sid, short := inputStickerSetID(in.Stickerset)
+	if sid == 0 && short != "" {
+		if row, _ := r.store.GetStickerSetByShortName(ctx, short); row != nil {
+			sid = row.ID
+		}
+	}
+	_ = r.store.UpdateChannelField(ctx, chID, "stickerset_id = $2", sid)
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) channelsReadMessageContents(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.ChannelsReadMessageContentsRequest)
+	chID, err := resolveInputChannelID(in.Channel)
+	if err == nil && len(in.Id) > 0 {
+		for _, mid := range in.Id {
+			_ = r.store.RecordMessageRead(ctx, store.PeerTypeChannel, chID, mid, uid)
+		}
+	}
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) channelsEditLocation(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	in := req.(*tl.ChannelsEditLocationRequest)
+	chID, err := resolveInputChannelID(in.Channel)
+	if err != nil {
+		return nil, err
+	}
+	locBytes, _ := json.Marshal(map[string]any{"address": in.Address, "has_geo": in.GeoPoint != nil})
+	_ = r.store.UpdateChannelField(ctx, chID, "location_json = $2", locBytes)
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) channelsReorderUsernames(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	in := req.(*tl.ChannelsReorderUsernamesRequest)
+	chID, err := resolveInputChannelID(in.Channel)
+	if err != nil {
+		return nil, err
+	}
+	_ = r.store.ReorderPeerUsernames(ctx, store.PeerTypeChannel, chID, in.Order)
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) channelsToggleUsername(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	in := req.(*tl.ChannelsToggleUsernameRequest)
+	chID, err := resolveInputChannelID(in.Channel)
+	if err != nil {
+		return nil, err
+	}
+	active := tl.IsTrue(in.Active)
+	_ = r.store.UpsertPeerUsername(ctx, store.PeerTypeChannel, chID, in.Username, active)
+	if active {
+		uname := strings.TrimSpace(in.Username)
+		_ = r.store.UpdateChannelField(ctx, chID, "username = $2", &uname)
+	}
+	return tl.FromBool(true), nil
 }
 
 func (r *Router) channelsGetChannelRecommendations(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {

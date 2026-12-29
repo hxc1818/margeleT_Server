@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -242,6 +243,9 @@ func (s *Store) JoinChannel(ctx context.Context, channelID, userID, inviterID in
 	if err != nil {
 		return err
 	}
+	_, _ = tx.Exec(ctx, `
+		DELETE FROM user_kv WHERE user_id = $1 AND namespace = 'left_channels' AND key = $2
+	`, userID, strconv.FormatInt(channelID, 10))
 	return tx.Commit(ctx)
 }
 
@@ -256,6 +260,14 @@ func (s *Store) LeaveChannel(ctx context.Context, channelID, userID int64) error
 		return err
 	}
 	_, err = tx.Exec(ctx, `DELETE FROM dialogs WHERE user_id = $1 AND peer_type = $2 AND peer_id = $3`, userID, PeerTypeChannel, channelID)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO user_kv (user_id, namespace, key, value_json, updated_at)
+		VALUES ($1, 'left_channels', $2, 'true'::jsonb, NOW())
+		ON CONFLICT (user_id, namespace, key) DO UPDATE SET value_json = 'true'::jsonb, updated_at = NOW()
+	`, userID, strconv.FormatInt(channelID, 10))
 	if err != nil {
 		return err
 	}

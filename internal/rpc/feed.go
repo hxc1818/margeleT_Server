@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/hxc1818/margeleT_Server/internal/store"
 	"github.com/hxc1818/margeleT_Server/pkg/mtproto/session"
 	"github.com/hxc1818/margeleT_Server/pkg/tl"
 )
@@ -49,13 +50,44 @@ func (r *Router) feedGetFeed(ctx context.Context, sc *session.SessionContext, _ 
 	if err != nil {
 		return nil, err
 	}
-	return &tl.FeedFeedMessagesNotModified{Settings: r.loadFeedSettings(ctx, uid)}, nil
+	channels, _ := r.store.ListUserJoinedChannels(ctx, uid)
+	hiddenIDs, _ := r.store.ListFeedHiddenChannels(ctx, uid)
+	hiddenSet := make(map[int64]bool, len(hiddenIDs))
+	for _, id := range hiddenIDs {
+		hiddenSet[id] = true
+	}
+	var msgs []tl.MessageClass
+	var chats []tl.ChatClass
+	for _, ch := range channels {
+		if hiddenSet[ch.ID] {
+			continue
+		}
+		chats = append(chats, r.channelToTL(ch, 1, true))
+		hist, _ := r.store.GetChannelHistory(ctx, ch.ID, 0, 10, 0, 0)
+		for _, hm := range hist {
+			msgs = append(msgs, r.channelMessageToTL(hm, ch))
+			if len(msgs) >= 30 {
+				break
+			}
+		}
+		if len(msgs) >= 30 {
+			break
+		}
+	}
+	return &tl.FeedFeedMessages{
+		Settings: r.loadFeedSettings(ctx, uid),
+		Messages: msgs,
+		Chats:    chats,
+	}, nil
 }
 
-func (r *Router) feedReadFeed(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) feedReadFeed(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
+	_ = r.store.SetKV(ctx, uid, "feed", "last_read", int32(time.Now().Unix()))
+	_ = req
 	return &tl.Updates{Date: int32(time.Now().Unix())}, nil
 }
 
@@ -83,16 +115,28 @@ func (r *Router) feedSetInterestCategories(ctx context.Context, sc *session.Sess
 	return tl.FromBool(true), nil
 }
 
-func (r *Router) feedLikePost(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) feedLikePost(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
+	}
+	in := req.(*tl.FeedLikePostRequest)
+	_, pid, err := resolveInputPeer(sc, in.Peer)
+	if err == nil && pid != 0 {
+		_ = r.store.SetFeedPostReaction(ctx, uid, pid, in.MsgId, 1)
 	}
 	return tl.FromBool(true), nil
 }
 
-func (r *Router) feedDislikePost(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) feedDislikePost(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
+	}
+	in := req.(*tl.FeedDislikePostRequest)
+	_, pid, err := resolveInputPeer(sc, in.Peer)
+	if err == nil && pid != 0 {
+		_ = r.store.SetFeedPostReaction(ctx, uid, pid, in.MsgId, -1)
 	}
 	return tl.FromBool(true), nil
 }
@@ -165,11 +209,29 @@ func (r *Router) feedTranslatePosts(_ context.Context, sc *session.SessionContex
 	return &tl.MessagesTranslateResult{Result: res}, nil
 }
 
-func (r *Router) feedGetHiddenChannels(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) feedGetHiddenChannels(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.FeedHiddenChannels{}, nil
+	ids, _ := r.store.ListFeedHiddenChannels(ctx, uid)
+	items := make([]tl.FeedHiddenChannelClass, 0, len(ids))
+	chats := make([]tl.ChatClass, 0, len(ids))
+	now := int32(time.Now().Unix())
+	for _, cid := range ids {
+		items = append(items, &tl.FeedHiddenChannel{
+			Peer:     &tl.PeerChannel{ChannelId: cid},
+			HiddenAt: now,
+		})
+		if ch, err := r.store.GetChannel(ctx, cid); err == nil && ch != nil {
+			chats = append(chats, r.channelToTL(ch, 1, false))
+		}
+	}
+	return &tl.FeedHiddenChannels{
+		Count: int32(len(items)),
+		Items: items,
+		Chats: chats,
+	}, nil
 }
 
 func (r *Router) feedSetChannelHidden(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -182,10 +244,7 @@ func (r *Router) feedSetChannelHidden(ctx context.Context, sc *session.SessionCo
 	if err != nil {
 		return nil, err
 	}
-	if tl.IsTrue(in.Hidden) {
-		_ = r.store.SetKV(ctx, uid, "feed_hidden", string(rune(chID)), chID)
-	} else {
-		_ = r.store.DeleteKV(ctx, uid, "feed_hidden", string(rune(chID)))
-	}
+	_ = r.store.SetFeedHiddenChannel(ctx, uid, chID, tl.IsTrue(in.Hidden))
+	_ = store.PeerTypeChannel
 	return tl.FromBool(true), nil
 }

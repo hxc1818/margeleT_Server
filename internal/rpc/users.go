@@ -2,7 +2,6 @@ package rpc
 
 import (
 	"context"
-	"time"
 
 	"github.com/hxc1818/margeleT_Server/pkg/mtproto/session"
 	"github.com/hxc1818/margeleT_Server/pkg/tl"
@@ -79,52 +78,57 @@ func (r *Router) usersGetFullUser(ctx context.Context, sc *session.SessionContex
 		stargiftsCount = tl.Ptr(int32(len(gifts)))
 	}
 
+	fullUser := &tl.UserFull{
+		PhoneCallsAvailable: true,
+		VideoCallsAvailable: true,
+		CanPinMessage:       true,
+		DisplayGiftsButton:  true,
+		Id:                  u.ID,
+		About:               about,
+		Settings:            &tl.PeerSettings{},
+		ProfilePhoto:        profilePhoto,
+		NotifySettings:      defaultNotifySettings(),
+		StargiftsCount:      stargiftsCount,
+	}
+	r.hydrateUserFull(ctx, uid, u.ID, fullUser)
 	return &tl.UsersUserFull{
-		FullUser: &tl.UserFull{
-			PhoneCallsAvailable: true,
-			VideoCallsAvailable: true,
-			CanPinMessage:       true,
-			DisplayGiftsButton:  true,
-			Id:                  u.ID,
-			About:               about,
-			Settings:            &tl.PeerSettings{},
-			ProfilePhoto:        profilePhoto,
-			NotifySettings:      defaultNotifySettings(),
-			StargiftsCount:      stargiftsCount,
-		},
-		Users: []tl.UserClass{r.userToTL(ctx, u, uid)},
+		FullUser: fullUser,
+		Users:    []tl.UserClass{r.userToTL(ctx, u, uid)},
 	}, nil
 }
 
-func (r *Router) usersSetSecureValueErrors(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+func (r *Router) usersSetSecureValueErrors(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
 	if _, err := requireAuth(sc); err != nil {
 		return nil, err
+	}
+	in := req.(*tl.UsersSetSecureValueErrorsRequest)
+	targetID, _ := resolveInputUserID(sc, in.Id)
+	if targetID != 0 {
+		_ = r.store.SetKV(ctx, targetID, "secure_value_errors", "latest", len(in.Errors))
 	}
 	return tl.FromBool(true), nil
 }
 
-func (r *Router) usersGetRequirementsToContact(_ context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) usersGetRequirementsToContact(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	in := req.(*tl.UsersGetRequirementsToContactRequest)
-	out := make([]tl.RequirementToContactClass, len(in.Id))
-	for i := range in.Id {
-		out[i] = &tl.RequirementToContactEmpty{}
-	}
-	return &tl.VectorObject[tl.RequirementToContactClass]{Items: out}, nil
+	return r.usersGetRequirementsToContactImpl(ctx, sc, uid, req.(*tl.UsersGetRequirementsToContactRequest))
 }
 
-func (r *Router) usersGetSavedMusic(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) usersGetSavedMusic(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.UsersSavedMusicNotModified{}, nil
+	return r.usersGetSavedMusicImpl(ctx, sc, uid, req.(*tl.UsersGetSavedMusicRequest))
 }
 
-func (r *Router) usersSuggestBirthday(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) usersSuggestBirthday(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.Updates{Date: int32(time.Now().Unix())}, nil
+	return r.usersSuggestBirthdayImpl(ctx, sc, uid, req.(*tl.UsersSuggestBirthdayRequest))
 }

@@ -3,10 +3,14 @@ package rpc
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/hxc1818/margeleT_Server/internal/store"
 	"github.com/hxc1818/margeleT_Server/pkg/mtproto/session"
 	"github.com/hxc1818/margeleT_Server/pkg/tl"
 )
@@ -92,6 +96,18 @@ func (r *Router) accountUpdatePasswordSettings(ctx context.Context, sc *session.
 			hash = *ns.NewPasswordHash
 		}
 		_ = r.store.UpdatePasswordSettings(ctx, uid, nil, hash, 0, nil, nil, hint)
+		ps := map[string]string{}
+		if ns.Email != nil && *ns.Email != "" {
+			ps["email"] = *ns.Email
+		}
+		if ns.NewSecureSettings != nil {
+			if raw, err := tl.Marshal(ns.NewSecureSettings); err == nil {
+				ps["secure_tl"] = base64.StdEncoding.EncodeToString(raw)
+			}
+		}
+		if len(ps) > 0 {
+			_ = r.store.SetKV(ctx, uid, "account", "password_settings", ps)
+		}
 	}
 	return tl.FromBool(true), nil
 }
@@ -208,36 +224,292 @@ func (r *Router) accountResetAuthorization(ctx context.Context, sc *session.Sess
 	return tl.FromBool(true), nil
 }
 
-func (r *Router) accountGetNotifySettings(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	return defaultNotifySettings(), nil
+type savedPrivacyRule struct {
+	Kind string  `json:"kind"`
+	IDs  []int64 `json:"ids,omitempty"`
 }
 
-func (r *Router) accountUpdateNotifySettings(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	return tl.FromBool(true), nil
+func resolveInputNotifyPeer(sc *session.SessionContext, peer tl.InputNotifyPeerClass) (string, int16, int64, tl.NotifyPeerClass) {
+	switch p := peer.(type) {
+	case *tl.InputNotifyUsers:
+		return "users", 0, 0, &tl.NotifyUsers{}
+	case *tl.InputNotifyChats:
+		return "chats", 0, 0, &tl.NotifyChats{}
+	case *tl.InputNotifyBroadcasts:
+		return "broadcasts", 0, 0, &tl.NotifyBroadcasts{}
+	case *tl.InputNotifyForumTopic:
+		pt, pid, err := resolveInputPeer(sc, p.Peer)
+		if err != nil {
+			return "users", 0, 0, &tl.NotifyUsers{}
+		}
+		return fmt.Sprintf("topic:%d:%d:%d", pt, pid, p.TopMsgId), pt, pid, &tl.NotifyForumTopic{Peer: peerToTL(pt, pid), TopMsgId: p.TopMsgId}
+	case *tl.InputNotifyPeer:
+		pt, pid, err := resolveInputPeer(sc, p.Peer)
+		if err != nil {
+			return "users", 0, 0, &tl.NotifyUsers{}
+		}
+		prefix := "user"
+		switch pt {
+		case store.PeerTypeChat:
+			prefix = "chat"
+		case store.PeerTypeChannel:
+			prefix = "channel"
+		}
+		return fmt.Sprintf("%s:%d", prefix, pid), pt, pid, &tl.NotifyPeer{Peer: peerToTL(pt, pid)}
+	default:
+		return "users", 0, 0, &tl.NotifyUsers{}
+	}
 }
 
-func (r *Router) accountGetPrivacy(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+func privacyKeyInfo(k tl.InputPrivacyKeyClass) (string, tl.PrivacyKeyClass) {
+	switch k.(type) {
+	case *tl.InputPrivacyKeyStatusTimestamp:
+		return "status_timestamp", &tl.PrivacyKeyStatusTimestamp{}
+	case *tl.InputPrivacyKeyChatInvite:
+		return "chat_invite", &tl.PrivacyKeyChatInvite{}
+	case *tl.InputPrivacyKeyPhoneCall:
+		return "phone_call", &tl.PrivacyKeyPhoneCall{}
+	case *tl.InputPrivacyKeyPhoneP2P:
+		return "phone_p2p", &tl.PrivacyKeyPhoneP2P{}
+	case *tl.InputPrivacyKeyForwards:
+		return "forwards", &tl.PrivacyKeyForwards{}
+	case *tl.InputPrivacyKeyProfilePhoto:
+		return "profile_photo", &tl.PrivacyKeyProfilePhoto{}
+	case *tl.InputPrivacyKeyPhoneNumber:
+		return "phone_number", &tl.PrivacyKeyPhoneNumber{}
+	case *tl.InputPrivacyKeyAddedByPhone:
+		return "added_by_phone", &tl.PrivacyKeyAddedByPhone{}
+	case *tl.InputPrivacyKeyVoiceMessages:
+		return "voice_messages", &tl.PrivacyKeyVoiceMessages{}
+	case *tl.InputPrivacyKeyAbout:
+		return "about", &tl.PrivacyKeyAbout{}
+	case *tl.InputPrivacyKeyBirthday:
+		return "birthday", &tl.PrivacyKeyBirthday{}
+	case *tl.InputPrivacyKeyStarGiftsAutoSave:
+		return "star_gifts_auto_save", &tl.PrivacyKeyStarGiftsAutoSave{}
+	case *tl.InputPrivacyKeyNoPaidMessages:
+		return "no_paid_messages", &tl.PrivacyKeyNoPaidMessages{}
+	case *tl.InputPrivacyKeySavedMusic:
+		return "saved_music", &tl.PrivacyKeySavedMusic{}
+	default:
+		return "status_timestamp", &tl.PrivacyKeyStatusTimestamp{}
+	}
+}
+
+func (r *Router) savedPrivacyRulesToTL(ctx context.Context, viewerID int64, saved []savedPrivacyRule) ([]tl.PrivacyRuleClass, []tl.UserClass, []tl.ChatClass) {
+	if len(saved) == 0 {
+		u, _ := r.store.GetUserByID(ctx, viewerID)
+		var users []tl.UserClass
+		if u != nil {
+			users = append(users, r.userToTL(ctx, u, viewerID))
+		}
+		return []tl.PrivacyRuleClass{&tl.PrivacyValueAllowAll{}}, users, nil
+	}
+	rules := make([]tl.PrivacyRuleClass, 0, len(saved))
+	uSet := map[int64]bool{viewerID: true}
+	cSet := map[int64]bool{}
+	for _, s := range saved {
+		switch s.Kind {
+		case "allow_contacts":
+			rules = append(rules, &tl.PrivacyValueAllowContacts{})
+		case "allow_all":
+			rules = append(rules, &tl.PrivacyValueAllowAll{})
+		case "allow_users":
+			rules = append(rules, &tl.PrivacyValueAllowUsers{Users: s.IDs})
+			for _, id := range s.IDs {
+				uSet[id] = true
+			}
+		case "disallow_contacts":
+			rules = append(rules, &tl.PrivacyValueDisallowContacts{})
+		case "disallow_all":
+			rules = append(rules, &tl.PrivacyValueDisallowAll{})
+		case "disallow_users":
+			rules = append(rules, &tl.PrivacyValueDisallowUsers{Users: s.IDs})
+			for _, id := range s.IDs {
+				uSet[id] = true
+			}
+		case "allow_chats":
+			rules = append(rules, &tl.PrivacyValueAllowChatParticipants{Chats: s.IDs})
+			for _, id := range s.IDs {
+				cSet[id] = true
+			}
+		case "disallow_chats":
+			rules = append(rules, &tl.PrivacyValueDisallowChatParticipants{Chats: s.IDs})
+			for _, id := range s.IDs {
+				cSet[id] = true
+			}
+		case "allow_close_friends":
+			rules = append(rules, &tl.PrivacyValueAllowCloseFriends{})
+		case "allow_premium":
+			rules = append(rules, &tl.PrivacyValueAllowPremium{})
+		case "allow_bots":
+			rules = append(rules, &tl.PrivacyValueAllowBots{})
+		case "disallow_bots":
+			rules = append(rules, &tl.PrivacyValueDisallowBots{})
+		}
+	}
+	if len(rules) == 0 {
+		rules = append(rules, &tl.PrivacyValueAllowAll{})
+	}
+	var users []tl.UserClass
+	for id := range uSet {
+		if u, err := r.store.GetUserByID(ctx, id); err == nil && u != nil {
+			users = append(users, r.userToTL(ctx, u, viewerID))
+		}
+	}
+	var chats []tl.ChatClass
+	for id := range cSet {
+		if c, err := r.store.GetChat(ctx, id); err == nil && c != nil {
+			chats = append(chats, r.chatToTL(c, 1))
+		} else if ch, err := r.store.GetChannel(ctx, id); err == nil && ch != nil {
+			chats = append(chats, r.channelToTL(ch, 1, false))
+		}
+	}
+	return rules, users, chats
+}
+
+func (r *Router) accountGetNotifySettings(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
 	uid, err := requireAuth(sc)
 	if err != nil {
 		return nil, err
 	}
-	u, _ := r.store.GetUserByID(ctx, uid)
-	var users []tl.UserClass
-	if u != nil {
-		users = append(users, r.userToTL(ctx, u, uid))
+	in := req.(*tl.AccountGetNotifySettingsRequest)
+	peerKey, _, _, _ := resolveInputNotifyPeer(sc, in.Peer)
+	ns, err := r.store.GetNotifySettings(ctx, uid, peerKey)
+	if err != nil {
+		return defaultNotifySettings(), nil
 	}
+	return notifySettingsToTL(ns), nil
+}
+
+func (r *Router) accountUpdateNotifySettings(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.AccountUpdateNotifySettingsRequest)
+	peerKey, pt, pid, notifyPeer := resolveInputNotifyPeer(sc, in.Peer)
+	row := store.NotifySettingsRow{
+		ShowPreviews: true,
+	}
+	if cur, err := r.store.GetNotifySettings(ctx, uid, peerKey); err == nil && cur != nil {
+		row = *cur
+	}
+	if s, ok := in.Settings.(*tl.InputPeerNotifySettings); ok {
+		if s.ShowPreviews != nil {
+			row.ShowPreviews = tl.IsTrue(s.ShowPreviews)
+		}
+		if s.Silent != nil {
+			row.Silent = tl.IsTrue(s.Silent)
+		}
+		if s.MuteUntil != nil {
+			row.MuteUntil = *s.MuteUntil
+		}
+		if s.StoriesMuted != nil {
+			row.StoriesMuted = tl.IsTrue(s.StoriesMuted)
+		}
+	}
+	_ = r.store.SetNotifySettings(ctx, uid, peerKey, row)
+	if pt != 0 && pid != 0 {
+		_ = r.store.SyncDialogMuteUntil(ctx, uid, pt, pid, row.MuteUntil)
+	}
+	if r.bus != nil {
+		r.bus.PublishToUser(uid, sc.AuthKeyID, &tl.Updates{
+			Updates: []tl.UpdateClass{
+				&tl.UpdateNotifySettings{
+					Peer:           notifyPeer,
+					NotifySettings: notifySettingsToTL(&row),
+				},
+			},
+			Date: int32(time.Now().Unix()),
+		})
+	}
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) accountGetPrivacy(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.AccountGetPrivacyRequest)
+	keyName, _ := privacyKeyInfo(in.Key)
+	raw, _ := r.store.GetPrivacyRules(ctx, uid, keyName)
+	var saved []savedPrivacyRule
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &saved)
+	}
+	rules, users, chats := r.savedPrivacyRulesToTL(ctx, uid, saved)
 	return &tl.AccountPrivacyRules{
-		Rules: []tl.PrivacyRuleClass{&tl.PrivacyValueAllowAll{}},
+		Rules: rules,
+		Chats: chats,
 		Users: users,
 	}, nil
 }
 
-func (r *Router) accountSetPrivacy(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) accountSetPrivacy(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
+	in := req.(*tl.AccountSetPrivacyRequest)
+	keyName, outKey := privacyKeyInfo(in.Key)
+	saved := make([]savedPrivacyRule, 0, len(in.Rules))
+	for _, ir := range in.Rules {
+		switch v := ir.(type) {
+		case *tl.InputPrivacyValueAllowContacts:
+			saved = append(saved, savedPrivacyRule{Kind: "allow_contacts"})
+		case *tl.InputPrivacyValueAllowAll:
+			saved = append(saved, savedPrivacyRule{Kind: "allow_all"})
+		case *tl.InputPrivacyValueAllowUsers:
+			var ids []int64
+			for _, iu := range v.Users {
+				if id, err := resolveInputUserID(sc, iu); err == nil && id != 0 {
+					ids = append(ids, id)
+				}
+			}
+			saved = append(saved, savedPrivacyRule{Kind: "allow_users", IDs: ids})
+		case *tl.InputPrivacyValueDisallowContacts:
+			saved = append(saved, savedPrivacyRule{Kind: "disallow_contacts"})
+		case *tl.InputPrivacyValueDisallowAll:
+			saved = append(saved, savedPrivacyRule{Kind: "disallow_all"})
+		case *tl.InputPrivacyValueDisallowUsers:
+			var ids []int64
+			for _, iu := range v.Users {
+				if id, err := resolveInputUserID(sc, iu); err == nil && id != 0 {
+					ids = append(ids, id)
+				}
+			}
+			saved = append(saved, savedPrivacyRule{Kind: "disallow_users", IDs: ids})
+		case *tl.InputPrivacyValueAllowChatParticipants:
+			saved = append(saved, savedPrivacyRule{Kind: "allow_chats", IDs: v.Chats})
+		case *tl.InputPrivacyValueDisallowChatParticipants:
+			saved = append(saved, savedPrivacyRule{Kind: "disallow_chats", IDs: v.Chats})
+		case *tl.InputPrivacyValueAllowCloseFriends:
+			saved = append(saved, savedPrivacyRule{Kind: "allow_close_friends"})
+		case *tl.InputPrivacyValueAllowPremium:
+			saved = append(saved, savedPrivacyRule{Kind: "allow_premium"})
+		case *tl.InputPrivacyValueAllowBots:
+			saved = append(saved, savedPrivacyRule{Kind: "allow_bots"})
+		case *tl.InputPrivacyValueDisallowBots:
+			saved = append(saved, savedPrivacyRule{Kind: "disallow_bots"})
+		}
+	}
+	b, _ := json.Marshal(saved)
+	_ = r.store.SetPrivacyRules(ctx, uid, keyName, b)
+	rules, users, chats := r.savedPrivacyRulesToTL(ctx, uid, saved)
+	if r.bus != nil {
+		r.bus.PublishToUser(uid, sc.AuthKeyID, &tl.Updates{
+			Updates: []tl.UpdateClass{&tl.UpdatePrivacy{Key: outKey, Rules: rules}},
+			Chats:   chats,
+			Users:   users,
+			Date:    int32(time.Now().Unix()),
+		})
+	}
 	return &tl.AccountPrivacyRules{
-		Rules: []tl.PrivacyRuleClass{&tl.PrivacyValueAllowAll{}},
+		Rules: rules,
+		Chats: chats,
+		Users: users,
 	}, nil
 }
 
@@ -323,11 +595,29 @@ func (r *Router) accountGetWallPapers(ctx context.Context, sc *session.SessionCo
 }
 
 func (r *Router) accountGetDefaultEmojis(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	return &tl.EmojiList{Hash: 1}, nil
+	docIDs := make([]int64, 0, 20)
+	for id := int64(9005001); id <= 9005020; id++ {
+		docIDs = append(docIDs, id)
+	}
+	return &tl.EmojiList{Hash: 1, DocumentId: docIDs}, nil
 }
 
-func (r *Router) accountGetEmojiStatuses(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	return &tl.AccountEmojiStatuses{Hash: 1}, nil
+func (r *Router) accountGetEmojiStatuses(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	statuses := make([]tl.EmojiStatusClass, 0, 20)
+	if sc.UserID > 0 {
+		var saved []int64
+		if ok, _ := r.store.GetKV(ctx, sc.UserID, "account", "recent_emoji_statuses", &saved); ok {
+			for _, id := range saved {
+				statuses = append(statuses, &tl.EmojiStatus{DocumentId: id})
+			}
+		}
+	}
+	if len(statuses) == 0 {
+		for id := int64(9005001); id <= 9005020; id++ {
+			statuses = append(statuses, &tl.EmojiStatus{DocumentId: id})
+		}
+	}
+	return &tl.AccountEmojiStatuses{Hash: 1, Statuses: statuses}, nil
 }
 
 func (r *Router) accountGetSavedRingtones(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
@@ -378,7 +668,12 @@ func (r *Router) accountGetAutoDownloadSettings(ctx context.Context, sc *session
 }
 
 func (r *Router) accountGetChatThemes(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	return &tl.AccountChatThemes{Hash: 1}, nil
+	emoticons := []string{"❤️", "💎", "🔥", "🎉", "🚀", "🦄"}
+	themes := make([]tl.ChatThemeClass, 0, len(emoticons))
+	for _, em := range emoticons {
+		themes = append(themes, &tl.ChatTheme{Emoticon: em})
+	}
+	return &tl.AccountChatThemes{Hash: 1, Themes: themes}, nil
 }
 
 func (r *Router) accountGetReactionsNotifySettings(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {

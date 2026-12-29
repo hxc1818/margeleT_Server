@@ -101,6 +101,12 @@ func (s *Store) CreateStickerSet(ctx context.Context, ownerID int64, title, shor
 	if err != nil {
 		return nil, err
 	}
+	for id <= 2000000100 {
+		id, err = s.NextID(ctx, "stickerset_id")
+		if err != nil {
+			return nil, err
+		}
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, err

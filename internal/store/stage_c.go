@@ -348,7 +348,19 @@ func (s *Store) ensureStarGiftsSeeded(ctx context.Context) {
 		       (5005, 'Teddy Bear', 25, false, 0, 0, 0),
 		       (5006, 'Ruby Rose', 250, true, 2000, 1995, 0),
 		       (5007, 'Golden Trophy', 1000, true, 250, 250, 0),
-		       (5008, 'Cosmic Crown', 2500, true, 100, 100, 0)
+		       (5008, 'Cosmic Crown', 2500, true, 100, 100, 0),
+		       (5009, 'Surprise Box', 25, false, 0, 0, 0),
+		       (5010, 'Flower Bouquet', 50, false, 0, 0, 0),
+		       (5011, 'Space Rocket', 50, false, 0, 0, 0),
+		       (5012, 'Champagne Bottle', 50, false, 0, 0, 0),
+		       (5013, 'Diamond Ring', 100, false, 0, 0, 0),
+		       (5014, 'Crystal Ball', 250, true, 2000, 1980, 0),
+		       (5015, 'Magic Wand', 150, false, 0, 0, 0),
+		       (5016, 'Party Popper', 50, false, 0, 0, 0),
+		       (5017, 'Sweet Lollipop', 15, false, 0, 0, 0),
+		       (5018, 'Eternal Flame', 100, false, 0, 0, 0),
+		       (5019, 'Mystic Unicorn', 1000, true, 1000, 998, 0),
+		       (5020, 'Sparkling Heart', 50, false, 0, 0, 0)
 		ON CONFLICT DO NOTHING
 	`)
 }

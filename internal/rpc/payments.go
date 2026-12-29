@@ -17,8 +17,8 @@ import (
 
 func (r *Router) registerPayments() {
 	// Bool handlers
+	r.register(&tl.PaymentsClearSavedInfoRequest{}, r.paymentsClearSavedInfo)
 	for _, fn := range []tl.Function{
-		&tl.PaymentsClearSavedInfoRequest{},
 		&tl.PaymentsChangeStarsSubscriptionRequest{},
 		&tl.PaymentsFulfillStarsSubscriptionRequest{},
 		&tl.PaymentsBotCancelStarsSubscriptionRequest{},
@@ -81,9 +81,9 @@ func (r *Router) registerPayments() {
 	// Star Gifts & Resale & Collections & Auctions
 	r.register(&tl.PaymentsGetStarGiftsRequest{}, r.paymentsGetStarGifts)
 	r.register(&tl.PaymentsGetConnectedStarRefBotsRequest{}, r.paymentsGetConnectedStarRefBots)
-	r.register(&tl.PaymentsGetConnectedStarRefBotRequest{}, r.paymentsGetConnectedStarRefBots)
-	r.register(&tl.PaymentsConnectStarRefBotRequest{}, r.paymentsGetConnectedStarRefBots)
-	r.register(&tl.PaymentsEditConnectedStarRefBotRequest{}, r.paymentsGetConnectedStarRefBots)
+	r.register(&tl.PaymentsGetConnectedStarRefBotRequest{}, r.paymentsGetConnectedStarRefBot)
+	r.register(&tl.PaymentsConnectStarRefBotRequest{}, r.paymentsConnectStarRefBot)
+	r.register(&tl.PaymentsEditConnectedStarRefBotRequest{}, r.paymentsEditConnectedStarRefBot)
 	r.register(&tl.PaymentsGetSuggestedStarRefBotsRequest{}, r.paymentsGetSuggestedStarRefBots)
 	r.register(&tl.PaymentsGetStarGiftUpgradePreviewRequest{}, r.paymentsGetStarGiftUpgradePreview)
 	r.register(&tl.PaymentsGetUniqueStarGiftRequest{}, r.paymentsGetUniqueStarGift)
@@ -173,8 +173,8 @@ func (r *Router) starGiftStickerDoc(docID, giftID int64, now int32) *tl.Document
 		Size:          sz,
 		DcId:          r.cfg.DCID,
 		Attributes: []tl.DocumentAttributeClass{
-			&tl.DocumentAttributeImageSize{W: 64, H: 64},
-			&tl.DocumentAttributeSticker{Alt: "🎁", Stickerset: &tl.InputStickerSetEmpty{}},
+			&tl.DocumentAttributeImageSize{W: 512, H: 512},
+			&tl.DocumentAttributeSticker{Alt: starGiftEmojiAlt(giftID), Stickerset: &tl.InputStickerSetID{Id: 2000000001, AccessHash: 2000000001 ^ 0x51a7c3}},
 		},
 	}
 }
@@ -456,11 +456,22 @@ func (r *Router) paymentsGetPaymentReceipt(ctx context.Context, sc *session.Sess
 	}, nil
 }
 
-func (r *Router) paymentsValidateRequestedInfo(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) paymentsValidateRequestedInfo(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.PaymentsValidatedRequestedInfo{}, nil
+	in := req.(*tl.PaymentsValidateRequestedInfoRequest)
+	if in.Save && in.Info != nil {
+		if raw, merr := tl.Marshal(in.Info); merr == nil {
+			_ = r.store.SetKV(ctx, uid, "payments", "saved_info", map[string]string{
+				"tl": base64.StdEncoding.EncodeToString(raw),
+			})
+		}
+	}
+	return &tl.PaymentsValidatedRequestedInfo{
+		Id: tl.Ptr("info_" + randomHex(6)),
+	}, nil
 }
 
 func (r *Router) starsBalanceUpdate(ctx context.Context, uid int64) tl.UpdateClass {
@@ -677,11 +688,38 @@ func (r *Router) paymentsSendPaymentForm(ctx context.Context, sc *session.Sessio
 	return &tl.PaymentsPaymentResult{Updates: upds}, nil
 }
 
-func (r *Router) paymentsGetSavedInfo(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) paymentsClearSavedInfo(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.PaymentsSavedInfo{}, nil
+	in := req.(*tl.PaymentsClearSavedInfoRequest)
+	if in.Info || in.Credentials {
+		_ = r.store.DeleteKV(ctx, uid, "payments", "saved_info")
+	}
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) paymentsGetSavedInfo(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	var saved struct {
+		TL string `json:"tl"`
+	}
+	out := &tl.PaymentsSavedInfo{}
+	if ok, _ := r.store.GetKV(ctx, uid, "payments", "saved_info", &saved); ok && saved.TL != "" {
+		if raw, derr := base64.StdEncoding.DecodeString(saved.TL); derr == nil {
+			if obj, oerr := tl.DecodeObject(tl.NewBufferFromBytes(raw)); oerr == nil {
+				if info, ok := obj.(tl.PaymentRequestedInfoClass); ok {
+					out.HasSavedCredentials = true
+					out.SavedInfo = info
+				}
+			}
+		}
+	}
+	return out, nil
 }
 
 func (r *Router) paymentsGetBankCardData(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
@@ -691,11 +729,16 @@ func (r *Router) paymentsGetBankCardData(_ context.Context, sc *session.SessionC
 	return &tl.PaymentsBankCardData{Title: "Local Card"}, nil
 }
 
-func (r *Router) paymentsExportInvoice(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) paymentsExportInvoice(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.PaymentsExportedInvoice{Url: "https://t.me/$invoice_" + randomHex(6)}, nil
+	in := req.(*tl.PaymentsExportInvoiceRequest)
+	slug := "inv_" + randomHex(8)
+	urlStr := "https://t.me/$" + slug
+	_ = r.store.SaveExportedInvoice(ctx, slug, uid, in.InvoiceMedia, urlStr)
+	return &tl.PaymentsExportedInvoice{Url: urlStr}, nil
 }
 
 func (r *Router) paymentsGetPremiumGiftCodeOptions(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
@@ -969,7 +1012,7 @@ func (r *Router) paymentsGetStarsGiveawayOptions(_ context.Context, sc *session.
 	return &tl.VectorObject[tl.StarsGiveawayOptionClass]{}, nil
 }
 
-const starGiftsCatalogHash int32 = 2
+const starGiftsCatalogHash int32 = 3
 
 func (r *Router) paymentsGetStarGifts(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
 	if _, err := requireAuth(sc); err != nil {
@@ -1052,18 +1095,124 @@ func (r *Router) starGiftUniqueToTL(g store.UserStarGiftRow) *tl.StarGiftUnique 
 	}
 }
 
-func (r *Router) paymentsGetConnectedStarRefBots(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
-		return nil, err
+func starRefConnToTL(c store.StarRefConnectionRow) *tl.ConnectedBotStarRef {
+	var dur *int32
+	if c.DurationMonths > 0 {
+		v := c.DurationMonths
+		dur = &v
 	}
-	return &tl.PaymentsConnectedStarRefBots{}, nil
+	return &tl.ConnectedBotStarRef{
+		Revoked:            c.Revoked,
+		Url:                c.URL,
+		Date:               int32(c.CreatedAt.Unix()),
+		BotId:              c.BotID,
+		CommissionPermille: c.CommissionPermille,
+		DurationMonths:     dur,
+		Revenue:            c.Revenue,
+	}
 }
 
-func (r *Router) paymentsGetSuggestedStarRefBots(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) starRefConnsResult(ctx context.Context, uid int64, rows []store.StarRefConnectionRow) *tl.PaymentsConnectedStarRefBots {
+	conns := make([]tl.ConnectedBotStarRefClass, 0, len(rows))
+	users := make([]tl.UserClass, 0, len(rows))
+	seen := map[int64]bool{}
+	for _, c := range rows {
+		conns = append(conns, starRefConnToTL(c))
+		if c.BotID != 0 && !seen[c.BotID] {
+			seen[c.BotID] = true
+			if u, err := r.store.GetUserByID(ctx, c.BotID); err == nil && u != nil {
+				users = append(users, r.userToTL(ctx, u, uid))
+			}
+		}
+	}
+	return &tl.PaymentsConnectedStarRefBots{
+		Count:         int32(len(conns)),
+		ConnectedBots: conns,
+		Users:         users,
+	}
+}
+
+func (r *Router) paymentsGetConnectedStarRefBots(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.PaymentsSuggestedStarRefBots{}, nil
+	in := req.(*tl.PaymentsGetConnectedStarRefBotsRequest)
+	pt, pid, _ := resolveInputPeer(sc, in.Peer)
+	rows, _ := r.store.ListStarRefConnections(ctx, uid, pt, pid)
+	return r.starRefConnsResult(ctx, uid, rows), nil
+}
+
+func (r *Router) paymentsGetConnectedStarRefBot(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.PaymentsGetConnectedStarRefBotRequest)
+	pt, pid, _ := resolveInputPeer(sc, in.Peer)
+	botID, _ := resolveInputUserID(sc, in.Bot)
+	rows, _ := r.store.ListStarRefConnections(ctx, uid, pt, pid)
+	var filtered []store.StarRefConnectionRow
+	for _, c := range rows {
+		if botID == 0 || c.BotID == botID {
+			filtered = append(filtered, c)
+		}
+	}
+	return r.starRefConnsResult(ctx, uid, filtered), nil
+}
+
+func (r *Router) paymentsConnectStarRefBot(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.PaymentsConnectStarRefBotRequest)
+	pt, pid, _ := resolveInputPeer(sc, in.Peer)
+	botID, _ := resolveInputUserID(sc, in.Bot)
+	urlStr := "https://t.me/bot?start=ref_" + randomHex(6)
+	row, cerr := r.store.CreateStarRefConnection(ctx, uid, pt, pid, botID, 100, 12, urlStr)
+	if cerr != nil || row == nil {
+		return r.starRefConnsResult(ctx, uid, nil), nil
+	}
+	return r.starRefConnsResult(ctx, uid, []store.StarRefConnectionRow{*row}), nil
+}
+
+func (r *Router) paymentsEditConnectedStarRefBot(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.PaymentsEditConnectedStarRefBotRequest)
+	row, err := r.store.EditStarRefConnection(ctx, uid, in.Link, in.Revoked)
+	if err != nil || row == nil {
+		return r.starRefConnsResult(ctx, uid, nil), nil
+	}
+	return r.starRefConnsResult(ctx, uid, []store.StarRefConnectionRow{*row}), nil
+}
+
+func (r *Router) paymentsGetSuggestedStarRefBots(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	bots, _ := r.store.ListPopularBots(ctx, 20)
+	programs := make([]tl.StarRefProgramClass, 0, len(bots))
+	users := make([]tl.UserClass, 0, len(bots))
+	for _, b := range bots {
+		programs = append(programs, &tl.StarRefProgram{
+			BotId:              b.UserID,
+			CommissionPermille: 100,
+			DurationMonths:     tl.Ptr(int32(12)),
+		})
+		if u, err := r.store.GetUserByID(ctx, b.UserID); err == nil && u != nil {
+			users = append(users, r.userToTL(ctx, u, uid))
+		}
+	}
+	return &tl.PaymentsSuggestedStarRefBots{
+		Count:         int32(len(programs)),
+		SuggestedBots: programs,
+		Users:         users,
+	}, nil
 }
 
 func (r *Router) paymentsGetStarGiftUpgradePreview(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {

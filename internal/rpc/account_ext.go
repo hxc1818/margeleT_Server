@@ -3,11 +3,14 @@ package rpc
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"strconv"
 	"time"
 
+	"github.com/hxc1818/margeleT_Server/internal/store"
 	"github.com/hxc1818/margeleT_Server/pkg/mtproto/session"
 	"github.com/hxc1818/margeleT_Server/pkg/tl"
 )
@@ -15,28 +18,28 @@ import (
 func (r *Router) registerAccountExt() {
 	r.register(&tl.AccountRegisterDeviceRequest{}, r.accountRegisterDevice)
 	r.register(&tl.AccountUnregisterDeviceRequest{}, r.accountUnregisterDevice)
-	r.register(&tl.AccountResetNotifySettingsRequest{}, r.accountBoolOK)
-	r.register(&tl.AccountReportPeerRequest{}, r.accountBoolOK)
+	r.register(&tl.AccountResetNotifySettingsRequest{}, r.accountResetNotifySettings)
+	r.register(&tl.AccountReportPeerRequest{}, r.accountKVSave("last_report"))
 	r.register(&tl.AccountDeleteAccountRequest{}, r.accountDeleteAccount)
 	r.register(&tl.AccountSetAccountTTLRequest{}, r.accountSetAccountTTL)
-	r.register(&tl.AccountSendChangePhoneCodeRequest{}, r.accountSentCodeStub)
+	r.register(&tl.AccountSendChangePhoneCodeRequest{}, r.accountSendChangePhoneCode)
 	r.register(&tl.AccountChangePhoneRequest{}, r.accountChangePhone)
-	r.register(&tl.AccountUpdateDeviceLockedRequest{}, r.accountBoolOK)
+	r.register(&tl.AccountUpdateDeviceLockedRequest{}, r.accountKVSave("device_locked"))
 	r.register(&tl.AccountGetPasswordSettingsRequest{}, r.accountGetPasswordSettings)
-	r.register(&tl.AccountSendConfirmPhoneCodeRequest{}, r.accountSentCodeStub)
-	r.register(&tl.AccountConfirmPhoneRequest{}, r.accountBoolOK)
+	r.register(&tl.AccountSendConfirmPhoneCodeRequest{}, r.accountSendConfirmPhoneCode)
+	r.register(&tl.AccountConfirmPhoneRequest{}, r.accountConfirmPhone)
 	r.register(&tl.AccountGetTmpPasswordRequest{}, r.accountGetTmpPassword)
 	r.register(&tl.AccountGetWebAuthorizationsRequest{}, r.accountGetWebAuthorizations)
-	r.register(&tl.AccountResetWebAuthorizationRequest{}, r.accountBoolOK)
-	r.register(&tl.AccountResetWebAuthorizationsRequest{}, r.accountBoolOK)
-	r.register(&tl.AccountGetAllSecureValuesRequest{}, r.accountEmptySecureValues)
-	r.register(&tl.AccountGetSecureValueRequest{}, r.accountEmptySecureValues)
+	r.register(&tl.AccountResetWebAuthorizationRequest{}, r.accountResetWebAuthorization)
+	r.register(&tl.AccountResetWebAuthorizationsRequest{}, r.accountResetWebAuthorizations)
+	r.register(&tl.AccountGetAllSecureValuesRequest{}, r.accountGetAllSecureValues)
+	r.register(&tl.AccountGetSecureValueRequest{}, r.accountGetSecureValue)
 	r.register(&tl.AccountSaveSecureValueRequest{}, r.accountSaveSecureValue)
-	r.register(&tl.AccountDeleteSecureValueRequest{}, r.accountBoolOK)
+	r.register(&tl.AccountDeleteSecureValueRequest{}, r.accountDeleteSecureValue)
 	r.register(&tl.AccountGetAuthorizationFormRequest{}, r.accountGetAuthorizationForm)
 	r.register(&tl.AccountAcceptAuthorizationRequest{}, r.accountBoolOK)
-	r.register(&tl.AccountSendVerifyPhoneCodeRequest{}, r.accountSentCodeStub)
-	r.register(&tl.AccountVerifyPhoneRequest{}, r.accountBoolOK)
+	r.register(&tl.AccountSendVerifyPhoneCodeRequest{}, r.accountSendVerifyPhoneCode)
+	r.register(&tl.AccountVerifyPhoneRequest{}, r.accountVerifyPhone)
 	r.register(&tl.AccountSendVerifyEmailCodeRequest{}, r.accountSendVerifyEmailCode)
 	r.register(&tl.AccountVerifyEmailRequest{}, r.accountVerifyEmail)
 	r.register(&tl.AccountInitTakeoutSessionRequest{}, r.accountInitTakeoutSession)
@@ -48,36 +51,36 @@ func (r *Router) registerAccountExt() {
 	r.register(&tl.AccountGetNotifyExceptionsRequest{}, r.accountEmptyUpdates)
 	r.register(&tl.AccountUploadWallPaperRequest{}, r.accountUploadWallPaper)
 	r.register(&tl.AccountSaveWallPaperRequest{}, r.accountSaveWallPaper)
-	r.register(&tl.AccountInstallWallPaperRequest{}, r.accountBoolOK)
+	r.register(&tl.AccountInstallWallPaperRequest{}, r.accountKVSave("installed_wallpaper"))
 	r.register(&tl.AccountResetWallPapersRequest{}, r.accountResetWallPapers)
 	r.register(&tl.AccountSaveAutoDownloadSettingsRequest{}, r.accountSaveAutoDownloadSettings)
 	r.register(&tl.AccountUploadThemeRequest{}, r.accountUploadTheme)
 	r.register(&tl.AccountCreateThemeRequest{}, r.accountCreateTheme)
 	r.register(&tl.AccountUpdateThemeRequest{}, r.accountUpdateTheme)
 	r.register(&tl.AccountSaveThemeRequest{}, r.accountSaveTheme)
-	r.register(&tl.AccountInstallThemeRequest{}, r.accountBoolOK)
+	r.register(&tl.AccountInstallThemeRequest{}, r.accountKVSave("installed_theme"))
 	r.register(&tl.AccountSetContentSettingsRequest{}, r.accountSetContentSettings)
 	r.register(&tl.AccountGetMultiWallPapersRequest{}, r.accountGetMultiWallPapers)
 	r.register(&tl.AccountSetGlobalPrivacySettingsRequest{}, r.accountSetGlobalPrivacySettings)
 	r.register(&tl.AccountReportProfilePhotoRequest{}, r.accountBoolOK)
 	r.register(&tl.AccountResetPasswordRequest{}, r.accountResetPassword)
 	r.register(&tl.AccountDeclinePasswordResetRequest{}, r.accountBoolOK)
-	r.register(&tl.AccountSetAuthorizationTTLRequest{}, r.accountBoolOK)
-	r.register(&tl.AccountChangeAuthorizationSettingsRequest{}, r.accountBoolOK)
+	r.register(&tl.AccountSetAuthorizationTTLRequest{}, r.accountKVSave("auth_ttl"))
+	r.register(&tl.AccountChangeAuthorizationSettingsRequest{}, r.accountKVSave("auth_settings"))
 	r.register(&tl.AccountSaveRingtoneRequest{}, r.accountSaveRingtone)
 	r.register(&tl.AccountUploadRingtoneRequest{}, r.accountUploadRingtone)
 	r.register(&tl.AccountUpdateEmojiStatusRequest{}, r.accountUpdateEmojiStatus)
-	r.register(&tl.AccountClearRecentEmojiStatusesRequest{}, r.accountBoolOK)
-	r.register(&tl.AccountReorderUsernamesRequest{}, r.accountBoolOK)
-	r.register(&tl.AccountToggleUsernameRequest{}, r.accountBoolOK)
+	r.register(&tl.AccountClearRecentEmojiStatusesRequest{}, r.accountClearRecentEmojiStatuses)
+	r.register(&tl.AccountReorderUsernamesRequest{}, r.accountReorderUsernames)
+	r.register(&tl.AccountToggleUsernameRequest{}, r.accountToggleUsername)
 	r.register(&tl.AccountGetAutoSaveSettingsRequest{}, r.accountGetAutoSaveSettings)
-	r.register(&tl.AccountSaveAutoSaveSettingsRequest{}, r.accountBoolOK)
+	r.register(&tl.AccountSaveAutoSaveSettingsRequest{}, r.accountSaveAutoSaveSettings)
 	r.register(&tl.AccountDeleteAutoSaveExceptionsRequest{}, r.accountBoolOK)
 	r.register(&tl.AccountInvalidateSignInCodesRequest{}, r.accountBoolOK)
 	r.register(&tl.AccountUpdateColorRequest{}, r.accountUpdateColor)
-	r.register(&tl.AccountGetDefaultBackgroundEmojisRequest{}, r.accountEmptyEmojiList)
-	r.register(&tl.AccountGetChannelDefaultEmojiStatusesRequest{}, r.accountEmptyEmojiStatuses)
-	r.register(&tl.AccountGetChannelRestrictedStatusEmojisRequest{}, r.accountEmptyEmojiList)
+	r.register(&tl.AccountGetDefaultBackgroundEmojisRequest{}, r.accountGetDefaultEmojis)
+	r.register(&tl.AccountGetChannelDefaultEmojiStatusesRequest{}, r.accountGetEmojiStatuses)
+	r.register(&tl.AccountGetChannelRestrictedStatusEmojisRequest{}, r.accountGetDefaultEmojis)
 	r.register(&tl.AccountUpdateBusinessWorkHoursRequest{}, r.accountKVSave("business_hours"))
 	r.register(&tl.AccountUpdateBusinessLocationRequest{}, r.accountKVSave("business_location"))
 	r.register(&tl.AccountUpdateBusinessGreetingMessageRequest{}, r.accountKVSave("business_greeting"))
@@ -86,21 +89,21 @@ func (r *Router) registerAccountExt() {
 	r.register(&tl.AccountGetConnectedBotsRequest{}, r.accountGetConnectedBots)
 	r.register(&tl.AccountGetBotBusinessConnectionRequest{}, r.accountEmptyUpdates)
 	r.register(&tl.AccountUpdateBusinessIntroRequest{}, r.accountKVSave("business_intro"))
-	r.register(&tl.AccountToggleConnectedBotPausedRequest{}, r.accountBoolOK)
-	r.register(&tl.AccountDisablePeerConnectedBotRequest{}, r.accountBoolOK)
-	r.register(&tl.AccountUpdateBirthdayRequest{}, r.accountKVSave("birthday"))
+	r.register(&tl.AccountToggleConnectedBotPausedRequest{}, r.accountKVSave("connected_bot_paused"))
+	r.register(&tl.AccountDisablePeerConnectedBotRequest{}, r.accountKVSave("connected_bot_disabled"))
+	r.register(&tl.AccountUpdateBirthdayRequest{}, r.accountUpdateBirthday)
 	r.register(&tl.AccountCreateBusinessChatLinkRequest{}, r.accountCreateBusinessChatLink)
 	r.register(&tl.AccountEditBusinessChatLinkRequest{}, r.accountEditBusinessChatLink)
 	r.register(&tl.AccountDeleteBusinessChatLinkRequest{}, r.accountDeleteBusinessChatLink)
 	r.register(&tl.AccountGetBusinessChatLinksRequest{}, r.accountGetBusinessChatLinks)
 	r.register(&tl.AccountResolveBusinessChatLinkRequest{}, r.accountResolveBusinessChatLink)
 	r.register(&tl.AccountUpdatePersonalChannelRequest{}, r.accountUpdatePersonalChannel)
-	r.register(&tl.AccountToggleSponsoredMessagesRequest{}, r.accountBoolOK)
+	r.register(&tl.AccountToggleSponsoredMessagesRequest{}, r.accountKVSave("sponsored_enabled"))
 	r.register(&tl.AccountSetReactionsNotifySettingsRequest{}, r.accountSetReactionsNotifySettings)
-	r.register(&tl.AccountGetCollectibleEmojiStatusesRequest{}, r.accountEmptyEmojiStatuses)
+	r.register(&tl.AccountGetCollectibleEmojiStatusesRequest{}, r.accountGetEmojiStatuses)
 	r.register(&tl.AccountGetPaidMessagesRevenueRequest{}, r.accountGetPaidMessagesRevenue)
-	r.register(&tl.AccountToggleNoPaidMessagesExceptionRequest{}, r.accountBoolOK)
-	r.register(&tl.AccountSetMainProfileTabRequest{}, r.accountBoolOK)
+	r.register(&tl.AccountToggleNoPaidMessagesExceptionRequest{}, r.accountKVSave("no_paid_messages_exception"))
+	r.register(&tl.AccountSetMainProfileTabRequest{}, r.accountKVSave("main_profile_tab"))
 	r.register(&tl.AccountSaveMusicRequest{}, r.accountSaveMusic)
 	r.register(&tl.AccountGetSavedMusicIdsRequest{}, r.accountGetSavedMusicIds)
 	r.register(&tl.AccountGetUniqueGiftChatThemesRequest{}, r.accountGetUniqueGiftChatThemes)
@@ -191,6 +194,69 @@ func (r *Router) accountSetAccountTTL(ctx context.Context, sc *session.SessionCo
 	return tl.FromBool(true), nil
 }
 
+func secureValueTypeName(t tl.SecureValueTypeClass) string {
+	switch t.(type) {
+	case *tl.SecureValueTypePersonalDetails:
+		return "personal_details"
+	case *tl.SecureValueTypePassport:
+		return "passport"
+	case *tl.SecureValueTypeDriverLicense:
+		return "driver_license"
+	case *tl.SecureValueTypeIdentityCard:
+		return "identity_card"
+	case *tl.SecureValueTypeInternalPassport:
+		return "internal_passport"
+	case *tl.SecureValueTypeAddress:
+		return "address"
+	case *tl.SecureValueTypeUtilityBill:
+		return "utility_bill"
+	case *tl.SecureValueTypeBankStatement:
+		return "bank_statement"
+	case *tl.SecureValueTypeRentalAgreement:
+		return "rental_agreement"
+	case *tl.SecureValueTypePassportRegistration:
+		return "passport_registration"
+	case *tl.SecureValueTypeTemporaryRegistration:
+		return "temporary_registration"
+	case *tl.SecureValueTypePhone:
+		return "phone"
+	case *tl.SecureValueTypeEmail:
+		return "email"
+	default:
+		return "personal_details"
+	}
+}
+
+func (r *Router) accountResetNotifySettings(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	_ = r.store.ResetNotifySettings(ctx, uid)
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) sendAccountPhoneCode(ctx context.Context, sc *session.SessionContext, phoneStr string) (tl.Object, error) {
+	phone := normalizePhone(phoneStr)
+	if phone == "" {
+		phone = phoneStr
+	}
+	code := randomDigits(5)
+	hash := randomHex(16)
+	exp := time.Now().UTC().Add(15 * time.Minute)
+	if err := r.store.SavePhoneCode(ctx, hash, phone, code, sc.AuthKeyID, exp); err != nil {
+		return nil, &session.RPCError{Code: 500, Message: "INTERNAL_ERROR"}
+	}
+	if r.codeSender != nil {
+		_ = r.codeSender.SendCode(ctx, phone, code, hash)
+	}
+	return &tl.AuthSentCode{
+		Type:          &tl.AuthSentCodeTypeSms{Length: 5},
+		PhoneCodeHash: hash,
+		Timeout:       tl.Ptr(int32(120)),
+	}, nil
+}
+
 func (r *Router) accountSentCodeStub(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
 	if _, err := requireAuth(sc); err != nil {
 		return nil, err
@@ -198,20 +264,121 @@ func (r *Router) accountSentCodeStub(_ context.Context, sc *session.SessionConte
 	return &tl.AuthSentCode{Type: &tl.AuthSentCodeTypeSms{Length: 5}, PhoneCodeHash: randomHex(16)}, nil
 }
 
-func (r *Router) accountChangePhone(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+func (r *Router) accountSendChangePhoneCode(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	in := req.(*tl.AccountSendChangePhoneCodeRequest)
+	return r.sendAccountPhoneCode(ctx, sc, in.PhoneNumber)
+}
+
+func (r *Router) accountSendVerifyPhoneCode(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	in := req.(*tl.AccountSendVerifyPhoneCodeRequest)
+	return r.sendAccountPhoneCode(ctx, sc, in.PhoneNumber)
+}
+
+func (r *Router) accountSendConfirmPhoneCode(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
 	uid, err := requireAuth(sc)
 	if err != nil {
 		return nil, err
 	}
 	u, _ := r.store.GetUserByID(ctx, uid)
+	phone := ""
+	if u != nil && u.Phone != nil {
+		phone = *u.Phone
+	}
+	if phone == "" {
+		phone = req.(*tl.AccountSendConfirmPhoneCodeRequest).Hash
+	}
+	return r.sendAccountPhoneCode(ctx, sc, phone)
+}
+
+func (r *Router) accountChangePhone(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.AccountChangePhoneRequest)
+	newPhone := normalizePhone(in.PhoneNumber)
+	if newPhone == "" {
+		return nil, &session.RPCError{Code: 400, Message: "PHONE_NUMBER_INVALID"}
+	}
+	rec, err := r.store.GetPhoneCode(ctx, in.PhoneCodeHash)
+	if err != nil || rec == nil {
+		return nil, &session.RPCError{Code: 400, Message: "PHONE_CODE_INVALID"}
+	}
+	if rec.Consumed || time.Now().UTC().After(rec.ExpiresAt) {
+		return nil, &session.RPCError{Code: 400, Message: "PHONE_CODE_EXPIRED"}
+	}
+	if rec.Code != in.PhoneCode {
+		return nil, &session.RPCError{Code: 400, Message: "PHONE_CODE_INVALID"}
+	}
+	if rec.Phone != "" && normalizePhone(rec.Phone) != newPhone {
+		return nil, &session.RPCError{Code: 400, Message: "PHONE_NUMBER_INVALID"}
+	}
+	_ = r.store.ConsumePhoneCode(ctx, in.PhoneCodeHash)
+	if err := r.store.ChangeUserPhone(ctx, uid, newPhone); err != nil {
+		return nil, &session.RPCError{Code: 400, Message: "PHONE_NUMBER_OCCUPIED"}
+	}
+	u, _ := r.store.GetUserByID(ctx, uid)
 	return r.userToTL(ctx, u, uid), nil
 }
 
-func (r *Router) accountGetPasswordSettings(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+func (r *Router) accountConfirmPhone(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
 	if _, err := requireAuth(sc); err != nil {
 		return nil, err
 	}
-	return &tl.AccountPasswordSettings{}, nil
+	in := req.(*tl.AccountConfirmPhoneRequest)
+	rec, err := r.store.GetPhoneCode(ctx, in.PhoneCodeHash)
+	if err != nil || rec == nil || rec.Consumed || time.Now().UTC().After(rec.ExpiresAt) || rec.Code != in.PhoneCode {
+		return nil, &session.RPCError{Code: 400, Message: "PHONE_CODE_INVALID"}
+	}
+	_ = r.store.ConsumePhoneCode(ctx, in.PhoneCodeHash)
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) accountVerifyPhone(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	in := req.(*tl.AccountVerifyPhoneRequest)
+	rec, err := r.store.GetPhoneCode(ctx, in.PhoneCodeHash)
+	if err != nil || rec == nil || rec.Consumed || time.Now().UTC().After(rec.ExpiresAt) || rec.Code != in.PhoneCode {
+		return nil, &session.RPCError{Code: 400, Message: "PHONE_CODE_INVALID"}
+	}
+	_ = r.store.ConsumePhoneCode(ctx, in.PhoneCodeHash)
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) accountGetPasswordSettings(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	var ps struct {
+		Email    string `json:"email"`
+		SecureTL string `json:"secure_tl"`
+	}
+	out := &tl.AccountPasswordSettings{}
+	if ok, _ := r.store.GetKV(ctx, uid, "account", "password_settings", &ps); ok {
+		if ps.Email != "" {
+			e := ps.Email
+			out.Email = &e
+		}
+		if ps.SecureTL != "" {
+			if raw, err := base64.StdEncoding.DecodeString(ps.SecureTL); err == nil {
+				if obj, err := tl.DecodeObject(tl.NewBufferFromBytes(raw)); err == nil {
+					if ss, ok := obj.(tl.SecureSecretSettingsClass); ok {
+						out.SecureSettings = ss
+					}
+				}
+			}
+		}
+	}
+	return out, nil
 }
 
 func (r *Router) accountGetTmpPassword(_ context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -224,25 +391,144 @@ func (r *Router) accountGetTmpPassword(_ context.Context, sc *session.SessionCon
 	return &tl.AccountTmpPassword{TmpPassword: tok, ValidUntil: int32(time.Now().Unix()) + in.Period}, nil
 }
 
-func (r *Router) accountGetWebAuthorizations(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) accountGetWebAuthorizations(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.AccountWebAuthorizations{}, nil
+	rows, _ := r.store.ListWebAuthorizations(ctx, uid)
+	auths := make([]tl.WebAuthorizationClass, 0, len(rows))
+	users := make([]tl.UserClass, 0, len(rows))
+	seen := map[int64]bool{}
+	for _, w := range rows {
+		auths = append(auths, &tl.WebAuthorization{
+			Hash:        w.Hash,
+			BotId:       w.BotID,
+			Domain:      w.Domain,
+			Browser:     w.Browser,
+			Platform:    w.Platform,
+			DateCreated: int32(w.DateCreated.Unix()),
+			DateActive:  int32(w.DateActive.Unix()),
+			Ip:          w.IP,
+			Region:      w.Region,
+		})
+		if w.BotID != 0 && !seen[w.BotID] {
+			seen[w.BotID] = true
+			if u, err := r.store.GetUserByID(ctx, w.BotID); err == nil && u != nil {
+				users = append(users, r.userToTL(ctx, u, uid))
+			}
+		}
+	}
+	return &tl.AccountWebAuthorizations{
+		Authorizations: auths,
+		Users:          users,
+	}, nil
 }
 
-func (r *Router) accountEmptySecureValues(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) accountResetWebAuthorization(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.VectorObject[tl.SecureValueClass]{}, nil
+	in := req.(*tl.AccountResetWebAuthorizationRequest)
+	_ = r.store.DeleteWebAuthorization(ctx, uid, in.Hash)
+	return tl.FromBool(true), nil
 }
 
-func (r *Router) accountSaveSecureValue(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) accountResetWebAuthorizations(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.SecureValue{Type: &tl.SecureValueTypePersonalDetails{}}, nil
+	rows, _ := r.store.ListWebAuthorizations(ctx, uid)
+	for _, w := range rows {
+		_ = r.store.DeleteWebAuthorization(ctx, uid, w.Hash)
+	}
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) decodeSecureValuesMap(vals map[string]json.RawMessage) []tl.SecureValueClass {
+	out := make([]tl.SecureValueClass, 0, len(vals))
+	for _, raw := range vals {
+		var saved struct {
+			TL string `json:"tl"`
+		}
+		if json.Unmarshal(raw, &saved) != nil || saved.TL == "" {
+			continue
+		}
+		b, err := base64.StdEncoding.DecodeString(saved.TL)
+		if err != nil {
+			continue
+		}
+		if obj, err := tl.DecodeObject(tl.NewBufferFromBytes(b)); err == nil {
+			if sv, ok := obj.(tl.SecureValueClass); ok {
+				out = append(out, sv)
+			}
+		}
+	}
+	return out
+}
+
+func (r *Router) accountGetAllSecureValues(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	m, _ := r.store.ListSecureValues(ctx, uid, nil)
+	return &tl.VectorObject[tl.SecureValueClass]{Items: r.decodeSecureValuesMap(m)}, nil
+}
+
+func (r *Router) accountGetSecureValue(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.AccountGetSecureValueRequest)
+	types := make([]string, 0, len(in.Types))
+	for _, t := range in.Types {
+		types = append(types, secureValueTypeName(t))
+	}
+	m, _ := r.store.ListSecureValues(ctx, uid, types)
+	return &tl.VectorObject[tl.SecureValueClass]{Items: r.decodeSecureValuesMap(m)}, nil
+}
+
+func (r *Router) accountSaveSecureValue(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.AccountSaveSecureValueRequest)
+	isv, ok := in.Value.(*tl.InputSecureValue)
+	if !ok {
+		return nil, &session.RPCError{Code: 400, Message: "SECURE_VALUE_INVALID"}
+	}
+	typeName := secureValueTypeName(isv.Type)
+	val := &tl.SecureValue{
+		Type:      isv.Type,
+		Data:      isv.Data,
+		PlainData: isv.PlainData,
+	}
+	rawPre, _ := tl.Marshal(val)
+	sum := sha256.Sum256(rawPre)
+	val.Hash = sum[:]
+	raw, _ := tl.Marshal(val)
+	payload, _ := json.Marshal(map[string]string{"tl": base64.StdEncoding.EncodeToString(raw)})
+	_ = r.store.SaveSecureValue(ctx, uid, typeName, payload)
+	return val, nil
+}
+
+func (r *Router) accountDeleteSecureValue(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.AccountDeleteSecureValueRequest)
+	types := make([]string, 0, len(in.Types))
+	for _, t := range in.Types {
+		types = append(types, secureValueTypeName(t))
+	}
+	_ = r.store.DeleteSecureValue(ctx, uid, types)
+	return tl.FromBool(true), nil
 }
 
 func (r *Router) accountGetAuthorizationForm(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
@@ -520,15 +806,100 @@ func (r *Router) accountUpdateEmojiStatus(ctx context.Context, sc *session.Sessi
 	}
 	in := req.(*tl.AccountUpdateEmojiStatusRequest)
 	_ = r.store.SetKV(ctx, uid, "account", "emoji_status", in.EmojiStatus)
+	if es, ok := in.EmojiStatus.(*tl.EmojiStatus); ok && es.DocumentId != 0 {
+		var saved []int64
+		_, _ = r.store.GetKV(ctx, uid, "account", "recent_emoji_statuses", &saved)
+		next := []int64{es.DocumentId}
+		for _, id := range saved {
+			if id != es.DocumentId && len(next) < 20 {
+				next = append(next, id)
+			}
+		}
+		_ = r.store.SetKV(ctx, uid, "account", "recent_emoji_statuses", next)
+	}
 	return tl.FromBool(true), nil
 }
 
-func (r *Router) accountGetAutoSaveSettings(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+func (r *Router) accountClearRecentEmojiStatuses(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	_ = r.store.DeleteKV(ctx, uid, "account", "recent_emoji_statuses")
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) accountReorderUsernames(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.AccountReorderUsernamesRequest)
+	_ = r.store.ReorderPeerUsernames(ctx, store.PeerTypeUser, uid, in.Order)
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) accountToggleUsername(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.AccountToggleUsernameRequest)
+	_ = r.store.TogglePeerUsername(ctx, store.PeerTypeUser, uid, in.Username, tl.IsTrue(in.Active))
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) accountUpdateBirthday(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.AccountUpdateBirthdayRequest)
+	if in.Birthday == nil {
+		_ = r.store.DeleteKV(ctx, uid, "account", "birthday")
+	} else {
+		_ = r.store.SetKV(ctx, uid, "account", "birthday", in.Birthday)
+	}
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) accountSaveAutoSaveSettings(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.AccountSaveAutoSaveSettingsRequest)
+	if in.Users {
+		_ = r.store.SetKV(ctx, uid, "account", "autosave_users", in.Settings)
+	}
+	if in.Chats {
+		_ = r.store.SetKV(ctx, uid, "account", "autosave_chats", in.Settings)
+	}
+	if in.Broadcasts {
+		_ = r.store.SetKV(ctx, uid, "account", "autosave_broadcasts", in.Settings)
+	}
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) accountGetAutoSaveSettings(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
 	if _, err := requireAuth(sc); err != nil {
 		return nil, err
 	}
-	def := &tl.AutoSaveSettings{Photos: true, Videos: true}
-	return &tl.AccountAutoSaveSettings{UsersSettings: def, ChatsSettings: def, BroadcastsSettings: def}, nil
+	load := func(key string) *tl.AutoSaveSettings {
+		def := &tl.AutoSaveSettings{Photos: true, Videos: true}
+		if sc.UserID > 0 {
+			var s tl.AutoSaveSettings
+			if ok, _ := r.store.GetKV(ctx, sc.UserID, "account", key, &s); ok {
+				return &s
+			}
+		}
+		return def
+	}
+	return &tl.AccountAutoSaveSettings{
+		UsersSettings:      load("autosave_users"),
+		ChatsSettings:      load("autosave_chats"),
+		BroadcastsSettings: load("autosave_broadcasts"),
+	}, nil
 }
 
 func (r *Router) accountUpdateColor(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -715,7 +1086,12 @@ func (r *Router) accountGetUniqueGiftChatThemes(_ context.Context, sc *session.S
 	if _, err := requireAuth(sc); err != nil {
 		return nil, err
 	}
-	return &tl.AccountChatThemes{Hash: 1}, nil
+	emoticons := []string{"❤️", "💎", "🔥", "🎉", "🚀", "🦄"}
+	themes := make([]tl.ChatThemeClass, 0, len(emoticons))
+	for _, em := range emoticons {
+		themes = append(themes, &tl.ChatTheme{Emoticon: em})
+	}
+	return &tl.AccountChatThemes{Hash: 1, Themes: themes}, nil
 }
 
 func (r *Router) accountInitPasskeyRegistration(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {

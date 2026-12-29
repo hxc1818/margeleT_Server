@@ -26,7 +26,7 @@ func (r *Router) registerMessagesSocial() {
 	r.register(&tl.MessagesReportReactionRequest{}, r.messagesBoolOK)
 	r.register(&tl.MessagesClearRecentReactionsRequest{}, r.messagesClearRecentReactions)
 	r.register(&tl.MessagesGetUnreadReactionsRequest{}, r.messagesEmptyMessages)
-	r.register(&tl.MessagesReadReactionsRequest{}, r.messagesEmptyAffectedHistory)
+	r.register(&tl.MessagesReadReactionsRequest{}, r.messagesReadReactions)
 	r.register(&tl.MessagesGetSavedReactionTagsRequest{}, r.messagesGetSavedReactionTags)
 	r.register(&tl.MessagesUpdateSavedReactionTagRequest{}, r.messagesUpdateSavedReactionTag)
 	r.register(&tl.MessagesGetDefaultTagReactionsRequest{}, r.messagesGetDefaultTagReactions)
@@ -65,7 +65,7 @@ func (r *Router) registerMessagesSocial() {
 	r.register(&tl.MessagesUpdateDialogFiltersOrderRequest{}, r.messagesUpdateDialogFiltersOrder)
 	r.register(&tl.MessagesToggleDialogFilterTagsRequest{}, r.messagesBoolOK)
 	r.register(&tl.MessagesToggleDialogPinRequest{}, r.messagesToggleDialogPin)
-	r.register(&tl.MessagesReorderPinnedDialogsRequest{}, r.messagesBoolOK)
+	r.register(&tl.MessagesReorderPinnedDialogsRequest{}, r.messagesReorderPinnedDialogs)
 	r.register(&tl.MessagesMarkDialogUnreadRequest{}, r.messagesMarkDialogUnread)
 	r.register(&tl.MessagesGetDialogUnreadMarksRequest{}, r.messagesGetDialogUnreadMarks)
 	r.register(&tl.MessagesSaveDraftRequest{}, r.messagesSaveDraft)
@@ -1088,6 +1088,38 @@ func (r *Router) messagesUpdateDialogFiltersOrder(ctx context.Context, sc *sessi
 	return tl.FromBool(true), nil
 }
 
+func (r *Router) messagesReadReactions(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.MessagesReadReactionsRequest)
+	pt, pid, perr := resolveInputPeer(sc, in.Peer)
+	var cnt int32
+	if perr == nil {
+		cnt, _ = r.store.MarkMessagesFlag(ctx, uid, pt, pid, "reactions_read", nil)
+	}
+	return &tl.MessagesAffectedHistory{Pts: 1, PtsCount: cnt}, nil
+}
+
+func (r *Router) messagesReorderPinnedDialogs(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.MessagesReorderPinnedDialogsRequest)
+	peers := make([]store.PeerRef, 0, len(in.Order))
+	for _, ip := range in.Order {
+		if idp, ok := ip.(*tl.InputDialogPeer); ok {
+			if pt, pid, perr := resolveInputPeer(sc, idp.Peer); perr == nil {
+				peers = append(peers, store.PeerRef{PeerType: pt, PeerID: pid})
+			}
+		}
+	}
+	_ = r.store.ReorderPinnedDialogs(ctx, uid, in.FolderId, peers)
+	return tl.FromBool(true), nil
+}
+
 func (r *Router) messagesToggleDialogPin(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
 	uid, err := requireAuth(sc)
 	if err != nil {
@@ -1382,6 +1414,11 @@ func (r *Router) messagesSendMultiMedia(ctx context.Context, sc *session.Session
 	pt, pid, err := resolveInputPeer(sc, in.Peer)
 	if err != nil {
 		return nil, err
+	}
+	if pt == store.PeerTypeUser {
+		if err := r.checkUserBlocked(ctx, uid, pid); err != nil {
+			return nil, err
+		}
 	}
 	replyTo := extractReplyToMsgID(in.ReplyTo)
 	allUpdates := make([]tl.UpdateClass, 0, len(in.MultiMedia)*2)

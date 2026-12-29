@@ -608,11 +608,35 @@ func (r *Router) walletGetExistingBalance(_ context.Context, sc *session.Session
 	return &tl.WalletExistingBalance{HasBalance: true, Url: r.httpBaseURL() + "/wallet"}, nil
 }
 
-func (r *Router) walletGetNfts(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) walletGetNfts(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.WalletNftItems{}, nil
+	rows, _ := r.store.ListWalletNFTs(ctx, uid)
+	w, _ := r.store.EnsureWallet(ctx, uid)
+	ownerAddr := ""
+	if w != nil {
+		ownerAddr = w.Address
+	}
+	items := make([]tl.WalletNftItemClass, 0, len(rows))
+	for i, nft := range rows {
+		col := nft.CollectionAddress
+		name := nft.Name
+		item := &tl.WalletNftItem{
+			Address:      nft.Address,
+			OwnerAddress: ownerAddr,
+			Index:        strconv.Itoa(i),
+		}
+		if col != "" {
+			item.CollectionAddress = &col
+		}
+		if name != "" {
+			item.Name = &name
+		}
+		items = append(items, item)
+	}
+	return &tl.WalletNftItems{Items: items}, nil
 }
 
 func (r *Router) walletTonConnectCreateSession(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {

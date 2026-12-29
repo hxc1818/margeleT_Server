@@ -39,60 +39,69 @@ func (r *Router) registerMessages() {
 	r.register(&tl.MessagesGetSuggestedDialogFiltersRequest{}, func(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
 		return &tl.VectorObject[tl.DialogFilterSuggestedClass]{}, nil
 	})
-	r.register(&tl.MessagesGetAvailableReactionsRequest{}, func(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
-		return &tl.MessagesAvailableReactions{Hash: 1}, nil
-	})
+	r.register(&tl.MessagesGetAvailableReactionsRequest{}, r.messagesGetAvailableReactions)
 	r.register(&tl.MessagesGetAvailableEffectsRequest{}, func(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
 		return &tl.MessagesAvailableEffects{Hash: 1}, nil
 	})
 	r.register(&tl.MessagesGetTopReactionsRequest{}, func(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
-		return &tl.MessagesReactions{Hash: 1}, nil
-	})
-	r.register(&tl.MessagesGetRecentReactionsRequest{}, func(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
-		return &tl.MessagesReactions{Hash: 1}, nil
-	})
-	r.register(&tl.MessagesGetStickersRequest{}, func(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
-		return &tl.MessagesStickers{Hash: 1}, nil
-	})
-	r.register(&tl.MessagesGetAllStickersRequest{}, func(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
-		return &tl.MessagesAllStickers{Hash: 1}, nil
-	})
-	r.register(&tl.MessagesGetFavedStickersRequest{}, func(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
-		return &tl.MessagesFavedStickers{Hash: 1}, nil
-	})
-	r.register(&tl.MessagesGetRecentStickersRequest{}, func(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
-		return &tl.MessagesRecentStickers{Hash: 1}, nil
-	})
-	r.register(&tl.MessagesGetStickerSetRequest{}, func(_ context.Context, _ *session.SessionContext, req tl.Function) (tl.Object, error) {
-		in := req.(*tl.MessagesGetStickerSetRequest)
-		set := &tl.StickerSet{
-			Id:        1,
-			Title:     "Stickers",
-			ShortName: "stickers",
-			Count:     0,
-			Hash:      1,
-		}
-		switch s := in.Stickerset.(type) {
-		case *tl.InputStickerSetID:
-			set.Id = s.Id
-			set.AccessHash = s.AccessHash
-		case *tl.InputStickerSetShortName:
-			if s.ShortName != "" {
-				set.ShortName = s.ShortName
-				set.Title = s.ShortName
-			}
-		case *tl.InputStickerSetEmpty:
-			return nil, &session.RPCError{Code: 400, Message: "STICKERSET_INVALID"}
-		}
-		return &tl.MessagesStickerSet{
-			Set:       set,
-			Packs:     nil,
-			Keywords:  nil,
-			Documents: nil,
+		return &tl.MessagesReactions{
+			Hash: 1,
+			Reactions: []tl.ReactionClass{
+				&tl.ReactionEmoji{Emoticon: "👍"},
+				&tl.ReactionEmoji{Emoticon: "❤️"},
+				&tl.ReactionEmoji{Emoticon: "🔥"},
+				&tl.ReactionEmoji{Emoticon: "🎉"},
+				&tl.ReactionEmoji{Emoticon: "🤩"},
+			},
 		}, nil
 	})
-	r.register(&tl.MessagesGetSavedGifsRequest{}, func(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
-		return &tl.MessagesSavedGifs{Hash: 1}, nil
+	r.register(&tl.MessagesGetRecentReactionsRequest{}, func(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+		return &tl.MessagesReactions{
+			Hash: 1,
+			Reactions: []tl.ReactionClass{
+				&tl.ReactionEmoji{Emoticon: "👍"},
+				&tl.ReactionEmoji{Emoticon: "❤️"},
+			},
+		}, nil
+	})
+	r.register(&tl.MessagesGetStickersRequest{}, r.messagesGetStickers)
+	r.register(&tl.MessagesGetAllStickersRequest{}, r.messagesGetAllStickers)
+	r.register(&tl.MessagesGetFavedStickersRequest{}, func(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+		uid, err := requireAuth(sc)
+		if err != nil {
+			return nil, err
+		}
+		ids, _ := r.store.ListStickerState(ctx, uid, "faved")
+		docs := make([]tl.DocumentClass, 0, len(ids))
+		for _, id := range ids {
+			docs = append(docs, r.stickerItemDocTL(ctx, id, "⭐", store.Default3DStickerSetID, store.Default3DStickerSetID^0x51a7c3))
+		}
+		return &tl.MessagesFavedStickers{Hash: int64(len(docs) + 1), Stickers: docs}, nil
+	})
+	r.register(&tl.MessagesGetRecentStickersRequest{}, func(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+		uid, err := requireAuth(sc)
+		if err != nil {
+			return nil, err
+		}
+		ids, _ := r.store.ListStickerState(ctx, uid, "recent")
+		docs := make([]tl.DocumentClass, 0, len(ids))
+		for _, id := range ids {
+			docs = append(docs, r.stickerItemDocTL(ctx, id, "🙂", store.Default3DStickerSetID, store.Default3DStickerSetID^0x51a7c3))
+		}
+		return &tl.MessagesRecentStickers{Hash: int64(len(docs) + 1), Stickers: docs}, nil
+	})
+	r.register(&tl.MessagesGetStickerSetRequest{}, r.messagesGetStickerSet)
+	r.register(&tl.MessagesGetSavedGifsRequest{}, func(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+		uid, err := requireAuth(sc)
+		if err != nil {
+			return nil, err
+		}
+		ids, _ := r.store.ListSavedGifs(ctx, uid)
+		docs := make([]tl.DocumentClass, 0, len(ids))
+		for _, id := range ids {
+			docs = append(docs, r.stickerItemDocTL(ctx, id, "🎞", 0, 0))
+		}
+		return &tl.MessagesSavedGifs{Hash: int64(len(docs) + 1), Gifs: docs}, nil
 	})
 	r.register(&tl.MessagesGetFeaturedStickersRequest{}, func(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
 		return &tl.MessagesFeaturedStickers{Hash: 1}, nil
@@ -100,9 +109,7 @@ func (r *Router) registerMessages() {
 	r.register(&tl.MessagesGetAttachMenuBotsRequest{}, func(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
 		return &tl.AttachMenuBots{Hash: 1}, nil
 	})
-	r.register(&tl.MessagesGetPeerSettingsRequest{}, func(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
-		return &tl.MessagesPeerSettings{Settings: &tl.PeerSettings{}}, nil
-	})
+	r.register(&tl.MessagesGetPeerSettingsRequest{}, r.messagesGetPeerSettings)
 	r.register(&tl.MessagesGetSavedDialogsRequest{}, func(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
 		return &tl.MessagesSavedDialogs{}, nil
 	})
@@ -412,6 +419,41 @@ func extractReplyToMsgID(rt tl.InputReplyToClass) int32 {
 	return 0
 }
 
+func (r *Router) messagesGetPeerSettings(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.MessagesGetPeerSettingsRequest)
+	pt, pid, err := resolveInputPeer(sc, in.Peer)
+	if err != nil {
+		return nil, err
+	}
+	settings := &tl.PeerSettings{}
+	var users []tl.UserClass
+	var chats []tl.ChatClass
+	switch pt {
+	case store.PeerTypeUser:
+		settings = r.userPeerSettingsToTL(ctx, uid, pid)
+		if u, err := r.store.GetUserByID(ctx, pid); err == nil && u != nil {
+			users = append(users, r.userToTL(ctx, u, uid))
+		}
+	case store.PeerTypeChat:
+		if c, err := r.store.GetChat(ctx, pid); err == nil && c != nil {
+			chats = append(chats, r.chatToTL(c, 1))
+		}
+	case store.PeerTypeChannel:
+		if ch, err := r.store.GetChannel(ctx, pid); err == nil && ch != nil {
+			chats = append(chats, r.channelToTL(ch, 1, false))
+		}
+	}
+	return &tl.MessagesPeerSettings{
+		Settings: settings,
+		Chats:    chats,
+		Users:    users,
+	}, nil
+}
+
 func (r *Router) deliverMessage(
 	ctx context.Context,
 	sc *session.SessionContext,
@@ -434,6 +476,9 @@ func (r *Router) deliverMessage(
 	now := int32(time.Now().Unix())
 
 	if pt == store.PeerTypeUser {
+		if err := r.checkUserBlocked(ctx, uid, pid); err != nil {
+			return nil, err
+		}
 		targetUser, err := r.store.GetUserByID(ctx, pid)
 		if err != nil || targetUser == nil {
 			return nil, &session.RPCError{Code: 400, Message: "PEER_ID_INVALID"}
@@ -615,6 +660,11 @@ func (r *Router) messagesSendMedia(ctx context.Context, sc *session.SessionConte
 	pt, pid, err := resolveInputPeer(sc, in.Peer)
 	if err != nil {
 		return nil, err
+	}
+	if pt == store.PeerTypeUser {
+		if err := r.checkUserBlocked(ctx, uid, pid); err != nil {
+			return nil, err
+		}
 	}
 
 	var mediaType string
@@ -857,6 +907,11 @@ func (r *Router) messagesForwardMessages(ctx context.Context, sc *session.Sessio
 	if err != nil {
 		return nil, err
 	}
+	if pt == store.PeerTypeUser {
+		if err := r.checkUserBlocked(ctx, uid, pid); err != nil {
+			return nil, err
+		}
+	}
 	origRows, _ := r.store.GetMessagesByIDs(ctx, uid, in.Id)
 	var allUpdates []tl.UpdateClass
 	for i, orig := range origRows {
@@ -1068,14 +1123,45 @@ func (r *Router) messagesSearchGlobal(ctx context.Context, sc *session.SessionCo
 	}, nil
 }
 
-func (r *Router) messagesGetSearchCounters(_ context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func messagesFilterKind(f tl.MessagesFilterClass) string {
+	switch f.(type) {
+	case *tl.InputMessagesFilterPhotos:
+		return "photo"
+	case *tl.InputMessagesFilterVideo, *tl.InputMessagesFilterRoundVideo:
+		return "video"
+	case *tl.InputMessagesFilterPhotoVideo:
+		return "photo"
+	case *tl.InputMessagesFilterDocument:
+		return "document"
+	case *tl.InputMessagesFilterVoice, *tl.InputMessagesFilterRoundVoice:
+		return "voice"
+	case *tl.InputMessagesFilterMusic:
+		return "music"
+	case *tl.InputMessagesFilterGif:
+		return "gif"
+	case *tl.InputMessagesFilterUrl:
+		return "url"
+	case *tl.InputMessagesFilterPinned:
+		return "pinned"
+	default:
+		return ""
+	}
+}
+
+func (r *Router) messagesGetSearchCounters(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
 	in := req.(*tl.MessagesGetSearchCountersRequest)
+	pt, pid, perr := resolveInputPeer(sc, in.Peer)
 	out := make([]tl.MessagesSearchCounterClass, 0, len(in.Filters))
 	for _, f := range in.Filters {
-		out = append(out, &tl.MessagesSearchCounter{Filter: f, Count: 0})
+		var cnt int32
+		if perr == nil {
+			cnt, _ = r.store.CountMessagesByFilter(ctx, uid, pt, pid, messagesFilterKind(f))
+		}
+		out = append(out, &tl.MessagesSearchCounter{Filter: f, Count: cnt})
 	}
 	return &tl.VectorObject[tl.MessagesSearchCounterClass]{Items: out}, nil
 }

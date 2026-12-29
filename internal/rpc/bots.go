@@ -16,16 +16,16 @@ func (r *Router) registerBots() {
 	r.register(&tl.BotsSendCustomRequestRequest{}, r.botsSendCustomRequest)
 	r.register(&tl.BotsAnswerWebhookJSONQueryRequest{}, r.botsBoolOK)
 	r.register(&tl.BotsSetBotCommandsRequest{}, r.botsSetBotCommands)
-	r.register(&tl.BotsResetBotCommandsRequest{}, r.botsBoolOK)
+	r.register(&tl.BotsResetBotCommandsRequest{}, r.botsResetBotCommands)
 	r.register(&tl.BotsGetBotCommandsRequest{}, r.botsGetBotCommands)
-	r.register(&tl.BotsSetBotMenuButtonRequest{}, r.botsBoolOK)
+	r.register(&tl.BotsSetBotMenuButtonRequest{}, r.botsSetBotMenuButton)
 	r.register(&tl.BotsGetBotMenuButtonRequest{}, r.botsGetBotMenuButton)
-	r.register(&tl.BotsSetBotBroadcastDefaultAdminRightsRequest{}, r.botsBoolOK)
-	r.register(&tl.BotsSetBotGroupDefaultAdminRightsRequest{}, r.botsBoolOK)
+	r.register(&tl.BotsSetBotBroadcastDefaultAdminRightsRequest{}, r.botsSetBotBroadcastDefaultAdminRights)
+	r.register(&tl.BotsSetBotGroupDefaultAdminRightsRequest{}, r.botsSetBotGroupDefaultAdminRights)
 	r.register(&tl.BotsSetBotInfoRequest{}, r.botsSetBotInfo)
 	r.register(&tl.BotsGetBotInfoRequest{}, r.botsGetBotInfo)
-	r.register(&tl.BotsReorderUsernamesRequest{}, r.botsBoolOK)
-	r.register(&tl.BotsToggleUsernameRequest{}, r.botsBoolOK)
+	r.register(&tl.BotsReorderUsernamesRequest{}, r.botsReorderUsernames)
+	r.register(&tl.BotsToggleUsernameRequest{}, r.botsToggleUsername)
 	r.register(&tl.BotsCanSendMessageRequest{}, r.botsBoolOK)
 	r.register(&tl.BotsAllowSendMessageRequest{}, r.botsEmptyUpdates)
 	r.register(&tl.BotsInvokeWebViewCustomMethodRequest{}, r.botsInvokeWebViewCustomMethod)
@@ -37,7 +37,7 @@ func (r *Router) registerBots() {
 	r.register(&tl.BotsGetPreviewInfoRequest{}, r.botsGetPreviewInfo)
 	r.register(&tl.BotsGetPreviewMediasRequest{}, r.botsGetPreviewMedias)
 	r.register(&tl.BotsUpdateUserEmojiStatusRequest{}, r.botsBoolOK)
-	r.register(&tl.BotsToggleUserEmojiStatusPermissionRequest{}, r.botsBoolOK)
+	r.register(&tl.BotsToggleUserEmojiStatusPermissionRequest{}, r.botsToggleUserEmojiStatusPermission)
 	r.register(&tl.BotsCheckDownloadFileParamsRequest{}, r.botsBoolOK)
 	r.register(&tl.BotsGetAdminedBotsRequest{}, r.botsGetAdminedBots)
 	r.register(&tl.BotsUpdateStarRefProgramRequest{}, r.botsUpdateStarRefProgram)
@@ -123,11 +123,154 @@ func (r *Router) botsGetBotCommands(ctx context.Context, sc *session.SessionCont
 	return &tl.VectorObject[tl.BotCommandClass]{Items: items}, nil
 }
 
-func (r *Router) botsGetBotMenuButton(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func adminRightsToMask(rights tl.ChatAdminRightsClass) int32 {
+	r, ok := rights.(*tl.ChatAdminRights)
+	if !ok || r == nil {
+		return 0
+	}
+	var m int32
+	if r.ChangeInfo {
+		m |= 1 << 0
+	}
+	if r.PostMessages {
+		m |= 1 << 1
+	}
+	if r.EditMessages {
+		m |= 1 << 2
+	}
+	if r.DeleteMessages {
+		m |= 1 << 3
+	}
+	if r.BanUsers {
+		m |= 1 << 4
+	}
+	if r.InviteUsers {
+		m |= 1 << 5
+	}
+	if r.PinMessages {
+		m |= 1 << 7
+	}
+	if r.AddAdmins {
+		m |= 1 << 9
+	}
+	if r.ManageCall {
+		m |= 1 << 11
+	}
+	if r.ManageTopics {
+		m |= 1 << 13
+	}
+	return m
+}
+
+func (r *Router) botsResetBotCommands(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
+	_ = r.store.SetBotCommands(ctx, uid, []map[string]string{})
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) botsSetBotMenuButton(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.BotsSetBotMenuButtonRequest)
+	botID, _ := resolveInputUserID(sc, in.UserId)
+	if botID == 0 {
+		botID = uid
+	}
+	var raw []byte
+	switch b := in.Button.(type) {
+	case *tl.BotMenuButton:
+		raw, _ = json.Marshal(map[string]string{"kind": "web_app", "text": b.Text, "url": b.Url})
+	default:
+		raw, _ = json.Marshal(map[string]string{"kind": "default"})
+	}
+	_ = r.store.SetBotMenuButton(ctx, botID, raw)
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) botsGetBotMenuButton(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.BotsGetBotMenuButtonRequest)
+	botID, _ := resolveInputUserID(sc, in.UserId)
+	if botID == 0 {
+		botID = uid
+	}
+	raw, err := r.store.GetBotMenuButton(ctx, botID)
+	if err == nil && len(raw) > 0 {
+		var saved struct {
+			Kind string `json:"kind"`
+			Text string `json:"text"`
+			Url  string `json:"url"`
+		}
+		if json.Unmarshal(raw, &saved) == nil && saved.Kind == "web_app" && saved.Url != "" {
+			return &tl.BotMenuButton{Text: saved.Text, Url: saved.Url}, nil
+		}
+	}
 	return &tl.BotMenuButtonDefault{}, nil
+}
+
+func (r *Router) botsSetBotBroadcastDefaultAdminRights(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.BotsSetBotBroadcastDefaultAdminRightsRequest)
+	_ = r.store.SetBotDefaultRights(ctx, uid, true, adminRightsToMask(in.AdminRights))
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) botsSetBotGroupDefaultAdminRights(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.BotsSetBotGroupDefaultAdminRightsRequest)
+	_ = r.store.SetBotDefaultRights(ctx, uid, false, adminRightsToMask(in.AdminRights))
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) botsReorderUsernames(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.BotsReorderUsernamesRequest)
+	botID, _ := resolveInputUserID(sc, in.Bot)
+	if botID == 0 {
+		botID = uid
+	}
+	_ = r.store.ReorderPeerUsernames(ctx, store.PeerTypeUser, botID, in.Order)
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) botsToggleUsername(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.BotsToggleUsernameRequest)
+	botID, _ := resolveInputUserID(sc, in.Bot)
+	if botID == 0 {
+		botID = uid
+	}
+	_ = r.store.TogglePeerUsername(ctx, store.PeerTypeUser, botID, in.Username, tl.IsTrue(in.Active))
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) botsToggleUserEmojiStatusPermission(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	_ = r.store.SetKV(ctx, uid, "bot_emoji_status_perm", "latest", req)
+	return tl.FromBool(true), nil
 }
 
 func (r *Router) botsSetBotInfo(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -163,11 +306,24 @@ func (r *Router) botsGetBotInfo(ctx context.Context, sc *session.SessionContext,
 	return &tl.BotsBotInfo{Name: name, About: about, Description: desc}, nil
 }
 
-func (r *Router) botsGetPopularAppBots(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) botsGetPopularAppBots(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.BotsPopularAppBots{}, nil
+	in := req.(*tl.BotsGetPopularAppBotsRequest)
+	lim := int(in.Limit)
+	if lim <= 0 {
+		lim = 20
+	}
+	bots, _ := r.store.ListPopularBots(ctx, lim)
+	users := make([]tl.UserClass, 0, len(bots))
+	for _, b := range bots {
+		if u, err := r.store.GetUserByID(ctx, b.UserID); err == nil && u != nil {
+			users = append(users, r.userToTL(ctx, u, uid))
+		}
+	}
+	return &tl.BotsPopularAppBots{Users: users}, nil
 }
 
 func previewMediaKeyAndJSON(ctx context.Context, r *Router, sc *session.SessionContext, uid int64, media tl.InputMediaClass) (string, []byte, tl.MessageMediaClass) {

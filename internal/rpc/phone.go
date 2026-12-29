@@ -18,7 +18,7 @@ func (r *Router) registerPhone() {
 	r.register(&tl.PhoneConfirmCallRequest{}, r.phoneConfirmCall)
 	r.register(&tl.PhoneReceivedCallRequest{}, r.phoneReceivedCall)
 	r.register(&tl.PhoneDiscardCallRequest{}, r.phoneDiscardCall)
-	r.register(&tl.PhoneSetCallRatingRequest{}, r.phoneEmptyUpdates)
+	r.register(&tl.PhoneSetCallRatingRequest{}, r.phoneSetCallRating)
 	r.register(&tl.PhoneSaveCallDebugRequest{}, r.phoneBoolOK)
 	r.register(&tl.PhoneSendSignalingDataRequest{}, r.phoneSendSignalingData)
 	r.register(&tl.PhoneSaveCallLogRequest{}, r.phoneBoolOK)
@@ -27,7 +27,7 @@ func (r *Router) registerPhone() {
 	r.register(&tl.PhoneCreateGroupCallRequest{}, r.phoneCreateGroupCall)
 	r.register(&tl.PhoneJoinGroupCallRequest{}, r.phoneJoinGroupCall)
 	r.register(&tl.PhoneLeaveGroupCallRequest{}, r.phoneLeaveGroupCall)
-	r.register(&tl.PhoneInviteToGroupCallRequest{}, r.phoneEmptyUpdates)
+	r.register(&tl.PhoneInviteToGroupCallRequest{}, r.phoneInviteToGroupCall)
 	r.register(&tl.PhoneDiscardGroupCallRequest{}, r.phoneDiscardGroupCall)
 	r.register(&tl.PhoneToggleGroupCallSettingsRequest{}, r.phoneToggleGroupCallSettings)
 	r.register(&tl.PhoneGetGroupCallRequest{}, r.phoneGetGroupCall)
@@ -41,8 +41,8 @@ func (r *Router) registerPhone() {
 	r.register(&tl.PhoneToggleGroupCallStartSubscriptionRequest{}, r.phoneEmptyUpdates)
 	r.register(&tl.PhoneStartScheduledGroupCallRequest{}, r.phoneEmptyUpdates)
 	r.register(&tl.PhoneSaveDefaultGroupCallJoinAsRequest{}, r.phoneBoolOK)
-	r.register(&tl.PhoneJoinGroupCallPresentationRequest{}, r.phoneEmptyUpdates)
-	r.register(&tl.PhoneLeaveGroupCallPresentationRequest{}, r.phoneEmptyUpdates)
+	r.register(&tl.PhoneJoinGroupCallPresentationRequest{}, r.phoneJoinGroupCallPresentation)
+	r.register(&tl.PhoneLeaveGroupCallPresentationRequest{}, r.phoneLeaveGroupCallPresentation)
 	r.register(&tl.PhoneGetGroupCallStreamChannelsRequest{}, r.phoneGetGroupCallStreamChannels)
 	r.register(&tl.PhoneGetGroupCallStreamRtmpUrlRequest{}, r.phoneGetGroupCallStreamRtmpUrl)
 	r.register(&tl.PhoneCreateConferenceCallRequest{}, r.phoneCreateConferenceCall)
@@ -128,6 +128,9 @@ func (r *Router) phoneRequestCall(ctx context.Context, sc *session.SessionContex
 	targetID, err := resolveInputUserID(sc, in.UserId)
 	if err != nil || targetID == 0 {
 		return nil, &session.RPCError{Code: 400, Message: "USER_ID_INVALID"}
+	}
+	if err := r.checkUserBlocked(ctx, uid, targetID); err != nil {
+		return nil, err
 	}
 	var tagA, tagB [16]byte
 	if r.reflector != nil {
@@ -637,11 +640,75 @@ func (r *Router) phoneGetGroupCallJoinAs(ctx context.Context, sc *session.Sessio
 	}, nil
 }
 
-func (r *Router) phoneExportGroupCallInvite(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+func (r *Router) phoneExportGroupCallInvite(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
 	if _, err := requireAuth(sc); err != nil {
 		return nil, err
 	}
-	return &tl.PhoneExportedGroupCallInvite{Link: "https://t.me/+call_" + randomHex(6)}, nil
+	in := req.(*tl.PhoneExportGroupCallInviteRequest)
+	callID := resolveInputGroupCallID(in.Call)
+	hash, err := r.store.SetGroupCallInviteHash(ctx, callID, randomHex(8))
+	if err != nil || hash == "" {
+		hash = randomHex(8)
+	}
+	return &tl.PhoneExportedGroupCallInvite{Link: "https://t.me/+call_" + hash}, nil
+}
+
+func (r *Router) phoneSetCallRating(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	_ = r.store.SetKV(ctx, uid, "phone", "last_call_rating", req)
+	return &tl.Updates{Date: int32(time.Now().Unix())}, nil
+}
+
+func (r *Router) phoneInviteToGroupCall(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.PhoneInviteToGroupCallRequest)
+	callID := resolveInputGroupCallID(in.Call)
+	var userIDs []int64
+	var users []tl.UserClass
+	for _, iu := range in.Users {
+		if id, err := resolveInputUserID(sc, iu); err == nil && id != 0 {
+			userIDs = append(userIDs, id)
+			if u, err := r.store.GetUserByID(ctx, id); err == nil && u != nil {
+				users = append(users, r.userToTL(ctx, u, uid))
+			}
+		}
+	}
+	if callID != 0 && len(userIDs) > 0 {
+		_ = r.store.InviteGroupCallParticipants(ctx, callID, userIDs)
+	}
+	return &tl.Updates{Users: users, Date: int32(time.Now().Unix())}, nil
+}
+
+func (r *Router) phoneJoinGroupCallPresentation(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.PhoneJoinGroupCallPresentationRequest)
+	callID := resolveInputGroupCallID(in.Call)
+	if callID != 0 {
+		_ = r.store.SetGroupCallPresentation(ctx, callID, uid, true)
+	}
+	return &tl.Updates{Date: int32(time.Now().Unix())}, nil
+}
+
+func (r *Router) phoneLeaveGroupCallPresentation(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.PhoneLeaveGroupCallPresentationRequest)
+	callID := resolveInputGroupCallID(in.Call)
+	if callID != 0 {
+		_ = r.store.SetGroupCallPresentation(ctx, callID, uid, false)
+	}
+	return &tl.Updates{Date: int32(time.Now().Unix())}, nil
 }
 
 func (r *Router) phoneGetGroupCallStreamChannels(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {

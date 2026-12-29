@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"sort"
+	"strconv"
 	"time"
 
 	"github.com/hxc1818/margeleT_Server/internal/store"
@@ -374,4 +377,180 @@ func defaultNotifySettings() *tl.PeerNotifySettings {
 		Silent:       tl.FromBool(false),
 		MuteUntil:    tl.Ptr(int32(0)),
 	}
+}
+
+func notifySettingsToTL(row *store.NotifySettingsRow) *tl.PeerNotifySettings {
+	if row == nil {
+		return defaultNotifySettings()
+	}
+	return &tl.PeerNotifySettings{
+		ShowPreviews: tl.FromBool(row.ShowPreviews),
+		Silent:       tl.FromBool(row.Silent),
+		MuteUntil:    tl.Ptr(row.MuteUntil),
+		StoriesMuted: tl.FromBool(row.StoriesMuted),
+	}
+}
+
+func (r *Router) checkUserBlocked(ctx context.Context, senderID, targetID int64) error {
+	if senderID == 0 || targetID == 0 || senderID == targetID {
+		return nil
+	}
+	if b, _ := r.store.IsBlocked(ctx, targetID, senderID); b {
+		return &session.RPCError{Code: 403, Message: "USER_IS_BLOCKED"}
+	}
+	if b, _ := r.store.IsBlocked(ctx, senderID, targetID); b {
+		return &session.RPCError{Code: 403, Message: "USER_IS_BLOCKED"}
+	}
+	return nil
+}
+
+func (r *Router) userPeerSettingsToTL(ctx context.Context, viewerID, targetID int64) *tl.PeerSettings {
+	if viewerID == 0 || targetID == 0 || viewerID == targetID {
+		return &tl.PeerSettings{}
+	}
+	isContact, _ := r.store.IsContact(ctx, viewerID, targetID)
+	blocked, _ := r.store.IsBlocked(ctx, viewerID, targetID)
+	return &tl.PeerSettings{
+		ReportSpam:   !isContact && !blocked,
+		AddContact:   !isContact && !blocked,
+		BlockContact: !isContact && !blocked,
+	}
+}
+
+func (r *Router) hydrateUserFull(ctx context.Context, viewerID, targetID int64, full *tl.UserFull) {
+	if full == nil {
+		return
+	}
+	if blocked, err := r.store.IsBlocked(ctx, viewerID, targetID); err == nil && blocked {
+		full.Blocked = true
+	}
+	if hidden, err := r.store.IsStoryPeerHidden(ctx, viewerID, targetID); err == nil && hidden {
+		full.BlockedMyStoriesFrom = true
+	}
+	if note, _, err := r.store.GetContactNote(ctx, viewerID, targetID); err == nil && note != "" {
+		full.Note = &tl.TextWithEntities{Text: note}
+	}
+	full.Settings = r.userPeerSettingsToTL(ctx, viewerID, targetID)
+
+	if ns, err := r.store.GetNotifySettings(ctx, viewerID, fmt.Sprintf("user:%d", targetID)); err == nil && ns != nil {
+		full.NotifySettings = notifySettingsToTL(ns)
+	} else if defNS, err := r.store.GetNotifySettings(ctx, viewerID, "users"); err == nil && defNS != nil {
+		full.NotifySettings = notifySettingsToTL(defNS)
+	}
+
+	var bday tl.Birthday
+	var wrappedBday struct {
+		Birthday tl.Birthday `json:"Birthday"`
+	}
+	if ok, _ := r.store.GetKV(ctx, targetID, "account", "birthday", &bday); ok && bday.Day > 0 && bday.Month > 0 {
+		full.Birthday = &bday
+	} else if ok, _ := r.store.GetKV(ctx, targetID, "account", "birthday", &wrappedBday); ok && wrappedBday.Birthday.Day > 0 && wrappedBday.Birthday.Month > 0 {
+		cp := wrappedBday.Birthday
+		full.Birthday = &cp
+	}
+
+	var pchan int64
+	if ok, _ := r.store.GetKV(ctx, targetID, "account", "personal_channel", &pchan); ok && pchan > 0 {
+		full.PersonalChannelId = &pchan
+	}
+
+	if kvs, err := r.store.ListKV(ctx, targetID, "saved_music"); err == nil && len(kvs) > 0 {
+		var ids []int64
+		for k := range kvs {
+			if id, err := strconv.ParseInt(k, 10, 64); err == nil && id > 0 {
+				ids = append(ids, id)
+			}
+		}
+		sort.Slice(ids, func(i, j int) bool { return ids[i] > ids[j] })
+		for _, id := range ids {
+			if f, err := r.store.GetFileByID(ctx, id); err == nil && f != nil {
+				full.SavedMusic = fileRowToDocument(f)
+				break
+			}
+		}
+	}
+}
+
+func (r *Router) usersGetRequirementsToContactImpl(ctx context.Context, sc *session.SessionContext, uid int64, in *tl.UsersGetRequirementsToContactRequest) (tl.Object, error) {
+	out := make([]tl.RequirementToContactClass, len(in.Id))
+	for i, iu := range in.Id {
+		out[i] = &tl.RequirementToContactEmpty{}
+		tid, err := resolveInputUserID(sc, iu)
+		if err != nil || tid == 0 || tid == uid {
+			continue
+		}
+		var gp struct {
+			NewNoncontactPeersRequirePremium bool   `json:"NewNoncontactPeersRequirePremium"`
+			NoncontactPeersPaidStars         *int64 `json:"NoncontactPeersPaidStars"`
+		}
+		if ok, _ := r.store.GetKV(ctx, tid, "account", "global_privacy", &gp); ok {
+			isContact, _ := r.store.IsContact(ctx, tid, uid)
+			if !isContact {
+				if gp.NoncontactPeersPaidStars != nil && *gp.NoncontactPeersPaidStars > 0 {
+					out[i] = &tl.RequirementToContactPaidMessages{StarsAmount: *gp.NoncontactPeersPaidStars}
+				} else if gp.NewNoncontactPeersRequirePremium {
+					out[i] = &tl.RequirementToContactPremium{}
+				}
+			}
+		}
+	}
+	return &tl.VectorObject[tl.RequirementToContactClass]{Items: out}, nil
+}
+
+func (r *Router) usersGetSavedMusicImpl(ctx context.Context, sc *session.SessionContext, uid int64, in *tl.UsersGetSavedMusicRequest) (tl.Object, error) {
+	targetID, err := resolveInputUserID(sc, in.Id)
+	if err != nil || targetID == 0 {
+		targetID = uid
+	}
+	kvs, _ := r.store.ListKV(ctx, targetID, "saved_music")
+	ids := make([]int64, 0, len(kvs))
+	for k := range kvs {
+		if id, err := strconv.ParseInt(k, 10, 64); err == nil && id > 0 {
+			ids = append(ids, id)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] > ids[j] })
+	total := int32(len(ids))
+	offset := int(in.Offset)
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > len(ids) {
+		offset = len(ids)
+	}
+	limit := int(in.Limit)
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	end := offset + limit
+	if end > len(ids) {
+		end = len(ids)
+	}
+	docs := make([]tl.DocumentClass, 0, end-offset)
+	for _, id := range ids[offset:end] {
+		if f, err := r.store.GetFileByID(ctx, id); err == nil && f != nil {
+			docs = append(docs, fileRowToDocument(f))
+		}
+	}
+	return &tl.UsersSavedMusic{
+		Count:     total,
+		Documents: docs,
+	}, nil
+}
+
+func (r *Router) usersSuggestBirthdayImpl(ctx context.Context, sc *session.SessionContext, uid int64, in *tl.UsersSuggestBirthdayRequest) (tl.Object, error) {
+	targetID, err := resolveInputUserID(sc, in.Id)
+	if err != nil || targetID == 0 {
+		return nil, &session.RPCError{Code: 400, Message: "USER_ID_INVALID"}
+	}
+	if err := r.checkUserBlocked(ctx, uid, targetID); err != nil {
+		return nil, err
+	}
+	act := &tl.MessageActionSuggestBirthday{Birthday: in.Birthday}
+	upds, users := r.deliverServiceAction(ctx, sc, uid, targetID, time.Now().UnixNano(), act)
+	return &tl.Updates{
+		Updates: upds,
+		Users:   users,
+		Date:    int32(time.Now().Unix()),
+	}, nil
 }

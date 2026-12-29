@@ -198,19 +198,19 @@ func TestWalletBackupAndGiftFixesEndToEnd(t *testing.T) {
 		t.Fatalf("expected ton_usd_rate=3.0, got %#v", cfgMap["ton_usd_rate"])
 	}
 
-	// 2. Verify Star Gifts catalog returns 8 gifts with valid 64x64 WebP sticker documents.
+	// 2. Verify Star Gifts catalog returns 20 gifts with valid 512x512 3D WebP sticker documents.
 	sgObj, err := cliA.Invoke(&tl.PaymentsGetStarGiftsRequest{Hash: 0})
 	if err != nil {
 		t.Fatalf("payments.getStarGifts: %v", err)
 	}
 	sgList := sgObj.(*tl.PaymentsStarGifts)
-	if len(sgList.Gifts) != 8 {
-		t.Fatalf("expected 8 star gifts, got %d", len(sgList.Gifts))
+	if len(sgList.Gifts) != 20 {
+		t.Fatalf("expected 20 star gifts, got %d", len(sgList.Gifts))
 	}
 	gift0 := sgList.Gifts[0].(*tl.StarGift)
 	stickerDoc := gift0.Sticker.(*tl.Document)
-	if stickerDoc.Size <= 100 {
-		t.Fatalf("expected non-trivial WebP sticker size > 100, got %d", stickerDoc.Size)
+	if stickerDoc.Size <= 1000 {
+		t.Fatalf("expected non-trivial 3D WebP sticker size > 1000, got %d", stickerDoc.Size)
 	}
 	fileObj, err := cliA.Invoke(&tl.UploadGetFileRequest{
 		Location: &tl.InputDocumentFileLocation{
@@ -225,7 +225,7 @@ func TestWalletBackupAndGiftFixesEndToEnd(t *testing.T) {
 		t.Fatalf("upload.getFile(sticker): %v", err)
 	}
 	upFile := fileObj.(*tl.UploadFile)
-	if int64(len(upFile.Bytes)) != stickerDoc.Size || len(upFile.Bytes) < 16 || string(upFile.Bytes[:4]) != "RIFF" || string(upFile.Bytes[8:16]) != "WEBPVP8L" {
+	if int64(len(upFile.Bytes)) != stickerDoc.Size || len(upFile.Bytes) < 16 || string(upFile.Bytes[:4]) != "RIFF" || string(upFile.Bytes[8:12]) != "WEBP" {
 		t.Fatalf("unexpected sticker bytes len=%d (doc.Size=%d) hdr=%q", len(upFile.Bytes), stickerDoc.Size, upFile.Bytes[:min(16, len(upFile.Bytes))])
 	}
 

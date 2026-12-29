@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -244,10 +245,46 @@ func (c *mtpClient) readLoop() {
 		}
 		obj, err := tl.Unmarshal(env.Payload)
 		if err != nil {
-			continue
+			if fb := decodeVectorRPCResult(env.Payload); fb != nil {
+				obj = fb
+			} else {
+				continue
+			}
 		}
 		c.handleIncoming(obj)
 	}
+}
+
+func decodeVectorRPCResult(payload []byte) tl.Object {
+	if len(payload) < 16 || binary.LittleEndian.Uint32(payload[0:4]) != tl.RPCResultID {
+		return nil
+	}
+	reqMsgID := int64(binary.LittleEndian.Uint64(payload[4:12]))
+	inner := payload[12:]
+	if len(inner) >= 8 && binary.LittleEndian.Uint32(inner[0:4]) == tl.GzipPackedID {
+		packed, berr := tl.NewBufferFromBytes(inner[4:]).ReadBytes()
+		if berr != nil {
+			return nil
+		}
+		gr, gerr := gzip.NewReader(bytes.NewReader(packed))
+		if gerr != nil {
+			return nil
+		}
+		raw, rerr := io.ReadAll(io.LimitReader(gr, 8<<20))
+		_ = gr.Close()
+		if rerr != nil {
+			return nil
+		}
+		inner = raw
+	}
+	if len(inner) < 8 || binary.LittleEndian.Uint32(inner[0:4]) != tl.VectorConstructorID {
+		return nil
+	}
+	v := &tl.VectorInt32{}
+	if err := v.Decode(tl.NewBufferFromBytes(inner[4:])); err != nil {
+		return nil
+	}
+	return &tl.RPCResult{ReqMsgID: reqMsgID, Result: v}
 }
 
 func (c *mtpClient) handleIncoming(obj tl.Object) {
