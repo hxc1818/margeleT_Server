@@ -343,22 +343,42 @@ func (r *Router) paymentsGetStarsGiveawayOptions(_ context.Context, sc *session.
 	return &tl.VectorObject[tl.StarsGiveawayOptionClass]{}, nil
 }
 
-func (r *Router) paymentsGetStarGifts(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+func (r *Router) paymentsGetStarGifts(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
 	if _, err := requireAuth(sc); err != nil {
 		return nil, err
 	}
+	if in, ok := req.(*tl.PaymentsGetStarGiftsRequest); ok && in.Hash == 1 {
+		return &tl.PaymentsStarGiftsNotModified{}, nil
+	}
 	rows, _ := r.store.ListStarGifts(ctx)
 	gifts := make([]tl.StarGiftClass, 0, len(rows))
+	now := int32(time.Now().Unix())
 	for _, g := range rows {
 		var rem, tot *int32
 		if g.Limited {
 			rem = tl.Ptr(g.Remains)
 			tot = tl.Ptr(g.Total)
 		}
+		docID := g.StickerDocID
+		if docID == 0 {
+			docID = g.ID + 9000000
+		}
 		gifts = append(gifts, &tl.StarGift{
-			Limited:             g.Limited,
-			Id:                  g.ID,
-			Sticker:             &tl.DocumentEmpty{Id: g.StickerDocID},
+			Limited: g.Limited,
+			Id:      g.ID,
+			Sticker: &tl.Document{
+				Id:            docID,
+				AccessHash:    docID ^ 0x5a5a5a5a,
+				FileReference: []byte{1},
+				Date:          now,
+				MimeType:      "image/webp",
+				Size:          1,
+				DcId:          r.cfg.DCID,
+				Attributes: []tl.DocumentAttributeClass{
+					&tl.DocumentAttributeImageSize{W: 512, H: 512},
+					&tl.DocumentAttributeSticker{Alt: "🎁", Stickerset: &tl.InputStickerSetEmpty{}},
+				},
+			},
 			Stars:               g.Stars,
 			AvailabilityRemains: rem,
 			AvailabilityTotal:   tot,

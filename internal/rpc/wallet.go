@@ -456,12 +456,31 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 		}
 		resp = map[string]any{"transactions": txs, "address_book": map[string]any{}}
 	case strings.Contains(ep, "estimatefee"):
+		srcFees := map[string]any{
+			"in_fwd_fee":  100000,
+			"storage_fee": 1000,
+			"gas_fee":     500000,
+			"fwd_fee":     200000,
+		}
 		resp = map[string]any{
-			"source_fees": map[string]any{
-				"in_fwd_fee":  100000,
-				"storage_fee": 1000,
-				"gas_fee":     500000,
-				"fwd_fee":     200000,
+			"ok":               true,
+			"source_fees":      srcFees,
+			"destination_fees": []any{},
+			"extra_currencies": map[string]any{},
+			"result": map[string]any{
+				"source_fees":      srcFees,
+				"destination_fees": []any{},
+				"extra_currencies": map[string]any{},
+			},
+		}
+	case strings.Contains(ep, "rungetmethod"):
+		resp = map[string]any{
+			"ok":        true,
+			"exit_code": 0,
+			"stack":     []any{[]any{"num", "0x1"}},
+			"result": map[string]any{
+				"exit_code": 0,
+				"stack":     []any{[]any{"num", "0x1"}},
 			},
 		}
 	case strings.Contains(ep, "nft/items"):
