@@ -2,12 +2,14 @@
 
 #include <QtCore/QByteArray>
 #include <QtCore/QCoreApplication>
+#include <QtCore/QDir>
 #include <QtCore/QEventLoop>
 #include <QtCore/QFile>
 #include <QtCore/QJsonArray>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
-#include <QtCore/QProcessEnvironment>
+#include <QtCore/QMutex>
+#include <QtCore/QMutexLocker>
 #include <QtCore/QTimer>
 #include <QtCore/QUrl>
 #include <QtNetwork/QNetworkAccessManager>
@@ -20,6 +22,39 @@ extern "C" {
 
 namespace MargeleT {
 namespace {
+
+QString DefaultBootstrapUrl() {
+	return QStringLiteral("http://127.0.0.1:8080/servers.json");
+}
+
+QMutex &StateMutex() {
+	static QMutex m;
+	return m;
+}
+
+std::vector<ServerProfile> &CachedList() {
+	static std::vector<ServerProfile> list;
+	return list;
+}
+
+QString ConfigFilePath() {
+	if (QCoreApplication::instance()) {
+		return QDir(QCoreApplication::applicationDirPath())
+			.filePath(QStringLiteral("margelet_config.json"));
+	}
+	return QStringLiteral("margelet_config.json");
+}
+
+QString ServersFallbackPath() {
+	if (QCoreApplication::instance()) {
+		const auto next = QDir(QCoreApplication::applicationDirPath())
+			.filePath(QStringLiteral("margelet_servers.json"));
+		if (QFile::exists(next)) {
+			return next;
+		}
+	}
+	return QStringLiteral("margelet_servers.json");
+}
 
 bool VerifyEd25519Signature(
 		const QByteArray &payload,
@@ -37,7 +72,7 @@ bool VerifyEd25519Signature(
 		EVP_PKEY_ED25519,
 		nullptr,
 		reinterpret_cast<const unsigned char *>(pub.constData()),
-		pub.size());
+		static_cast<size_t>(pub.size()));
 	if (!pkey) {
 		return false;
 	}
@@ -47,9 +82,9 @@ bool VerifyEd25519Signature(
 		ok = EVP_DigestVerify(
 			ctx,
 			reinterpret_cast<const unsigned char *>(sig.constData()),
-			sig.size(),
+			static_cast<size_t>(sig.size()),
 			reinterpret_cast<const unsigned char *>(payload.constData()),
-			payload.size()) == 1;
+			static_cast<size_t>(payload.size())) == 1;
 	}
 	if (ctx) {
 		EVP_MD_CTX_free(ctx);
@@ -66,14 +101,10 @@ std::vector<ServerProfile> ParseServersPayload(const QByteArray &jsonBytes) {
 		return out;
 	}
 	const auto arr = doc.object().value(QStringLiteral("servers")).toArray();
-	const auto wantId = qEnvironmentVariable("MARGELET_SERVER_ID");
 	for (const auto &v : arr) {
 		const auto o = v.toObject();
 		ServerProfile p;
 		p.id = o.value(QStringLiteral("id")).toString();
-		if (!wantId.isEmpty() && p.id != wantId) {
-			continue;
-		}
 		p.name = o.value(QStringLiteral("name")).toString();
 		p.dcId = o.value(QStringLiteral("dc_id")).toInt(2);
 		p.host = o.value(QStringLiteral("host")).toString().toStdString();
@@ -91,16 +122,60 @@ std::vector<ServerProfile> ParseServersPayload(const QByteArray &jsonBytes) {
 
 } // namespace
 
-QString ActiveBootstrapURL() {
-	const auto envUrl = qEnvironmentVariable("MARGELET_BOOTSTRAP_URL");
-	if (!envUrl.isEmpty()) {
-		return envUrl;
+ClientConfig LoadConfig() {
+	ClientConfig cfg;
+	cfg.bootstrapUrl = DefaultBootstrapUrl();
+
+	QFile f(ConfigFilePath());
+	if (f.open(QIODevice::ReadOnly)) {
+		const auto doc = QJsonDocument::fromJson(f.readAll());
+		if (doc.isObject()) {
+			const auto obj = doc.object();
+			const auto u = obj.value(QStringLiteral("bootstrap_url")).toString().trimmed();
+			if (!u.isEmpty()) {
+				cfg.bootstrapUrl = u;
+			}
+			cfg.selectedServerId = obj.value(QStringLiteral("selected_server_id")).toString().trimmed();
+			cfg.allowOfficialFallback = obj.value(QStringLiteral("allow_official_fallback")).toBool(false);
+		}
 	}
-	return QStringLiteral("http://127.0.0.1:8080/servers.json");
+
+	const auto envUrl = qEnvironmentVariable("MARGELET_BOOTSTRAP_URL").trimmed();
+	if (!envUrl.isEmpty()) {
+		cfg.bootstrapUrl = envUrl;
+	}
+	const auto envId = qEnvironmentVariable("MARGELET_SERVER_ID").trimmed();
+	if (!envId.isEmpty()) {
+		cfg.selectedServerId = envId;
+	}
+	if (!qEnvironmentVariableIsEmpty("MARGELET_ALLOW_OFFICIAL_FALLBACK")) {
+		cfg.allowOfficialFallback = true;
+	}
+	return cfg;
 }
 
-std::vector<ServerProfile> FetchServers() {
-	const auto urlStr = ActiveBootstrapURL();
+bool SaveConfig(const ClientConfig &cfg) {
+	QJsonObject obj;
+	obj.insert(QStringLiteral("bootstrap_url"), cfg.bootstrapUrl.isEmpty() ? DefaultBootstrapUrl() : cfg.bootstrapUrl);
+	obj.insert(QStringLiteral("selected_server_id"), cfg.selectedServerId);
+	obj.insert(QStringLiteral("allow_official_fallback"), cfg.allowOfficialFallback);
+	QFile f(ConfigFilePath());
+	if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+		return false;
+	}
+	f.write(QJsonDocument(obj).toJson(QJsonDocument::Indented));
+	return true;
+}
+
+QString ActiveBootstrapURL() {
+	return LoadConfig().bootstrapUrl;
+}
+
+std::vector<ServerProfile> FetchAllServers(const QString &urlOverride) {
+	const auto urlStr = urlOverride.trimmed().isEmpty()
+		? ActiveBootstrapURL()
+		: urlOverride.trimmed();
+
 	QNetworkAccessManager nam;
 	QNetworkRequest req{ QUrl(urlStr) };
 	req.setTransferTimeout(3000);
@@ -127,12 +202,58 @@ std::vector<ServerProfile> FetchServers() {
 	reply->deleteLater();
 
 	if (payload.isEmpty()) {
-		QFile fallback(QStringLiteral("margelet_servers.json"));
+		QFile fallback(ServersFallbackPath());
 		if (fallback.open(QIODevice::ReadOnly)) {
 			payload = fallback.readAll();
 		}
 	}
-	return ParseServersPayload(payload);
+
+	auto all = ParseServersPayload(payload);
+	{
+		QMutexLocker lock(&StateMutex());
+		CachedList() = all;
+	}
+	return all;
+}
+
+std::vector<ServerProfile> FetchServers() {
+	const auto cfg = LoadConfig();
+	const auto all = FetchAllServers(cfg.bootstrapUrl);
+	if (cfg.selectedServerId.isEmpty()) {
+		return all;
+	}
+	std::vector<ServerProfile> filtered;
+	for (const auto &s : all) {
+		if (s.id == cfg.selectedServerId) {
+			filtered.push_back(s);
+		}
+	}
+	return filtered.empty() ? all : filtered;
+}
+
+std::vector<ServerProfile> CachedServers() {
+	QMutexLocker lock(&StateMutex());
+	return CachedList();
+}
+
+QString ActiveServerLabel() {
+	const auto cfg = LoadConfig();
+	const auto cached = CachedServers();
+	if (!cfg.selectedServerId.isEmpty()) {
+		for (const auto &s : cached) {
+			if (s.id == cfg.selectedServerId) {
+				const auto title = s.name.isEmpty() ? s.id : s.name;
+				return title + QStringLiteral(" (") + QString::fromStdString(s.host) + QStringLiteral(":") + QString::number(s.port) + QStringLiteral(")");
+			}
+		}
+		return cfg.selectedServerId;
+	}
+	if (!cached.empty()) {
+		const auto &s = cached.front();
+		const auto title = s.name.isEmpty() ? s.id : s.name;
+		return title + QStringLiteral(" (") + QString::fromStdString(s.host) + QStringLiteral(":") + QString::number(s.port) + QStringLiteral(")");
+	}
+	return cfg.bootstrapUrl;
 }
 
 } // namespace MargeleT

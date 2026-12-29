@@ -1,17 +1,8 @@
---- a/Telegram/cmake/td_mtproto.cmake
-+++ b/Telegram/cmake/td_mtproto.cmake
-@@ -43,6 +43,8 @@
-     mtproto/mtproto_config.h
-     mtproto/mtproto_dc_options.cpp
-     mtproto/mtproto_dc_options.h
-+    mtproto/margelet_bootstrap.cpp
-+    mtproto/margelet_bootstrap.h
-     mtproto/mtproto_dh_utils.cpp
-     mtproto/mtproto_dh_utils.h
-     mtproto/mtproto_pch.h
+diff --git a/Telegram/SourceFiles/mtproto/mtproto_dc_options.cpp b/Telegram/SourceFiles/mtproto/mtproto_dc_options.cpp
+index 1d79ae9ee2..6a6c1c29ad 100644
 --- a/Telegram/SourceFiles/mtproto/mtproto_dc_options.cpp
 +++ b/Telegram/SourceFiles/mtproto/mtproto_dc_options.cpp
-@@ -8,6 +8,7 @@
+@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
  #include "mtproto/mtproto_dc_options.h"
  
  #include "mtproto/details/mtproto_rsa_public_key.h"
@@ -19,18 +10,15 @@
  #include "mtproto/facade.h"
  #include "mtproto/connection_tcp.h"
  #include "storage/serialize_common.h"
-@@ -168,6 +169,25 @@
- 	_data.clear();
+@@ -169,6 +170,23 @@ void DcOptions::constructFromBuiltIn() {
  
  	readBuiltInPublicKeys();
-+
+ 
 +	const auto margeletServers = MargeleT::FetchServers();
 +	if (!margeletServers.empty()) {
 +		for (const auto &srv : margeletServers) {
 +			if (!srv.rsaPublicKeyPem.isEmpty()) {
-+				auto parsed = RSAPublicKey(bytes::make_span(
-+					srv.rsaPublicKeyPem.constData(),
-+					srv.rsaPublicKeyPem.size()));
++				auto parsed = RSAPublicKey(bytes::make_span(srv.rsaPublicKeyPem));
 +				if (parsed.valid()) {
 +					_publicKeys.emplace(parsed.fingerprint(), std::move(parsed));
 +				}
@@ -39,21 +27,214 @@
 +		}
 +		return;
 +	}
-+	if (qEnvironmentVariableIsEmpty("MARGELET_ALLOW_OFFICIAL_FALLBACK")) {
++	if (!MargeleT::LoadConfig().allowOfficialFallback) {
 +		return;
 +	}
- 
++
  	const auto list = isTestMode()
  		? gsl::make_span(kBuiltInDcsTest)
+ 		: gsl::make_span(kBuiltInDcs).subspan(0);
+diff --git a/Telegram/SourceFiles/mtproto/special_config_request.cpp b/Telegram/SourceFiles/mtproto/special_config_request.cpp
+index 1f5f1ddda4..a4c4a66c3c 100644
 --- a/Telegram/SourceFiles/mtproto/special_config_request.cpp
 +++ b/Telegram/SourceFiles/mtproto/special_config_request.cpp
-@@ -235,6 +235,9 @@
+@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "mtproto/special_config_request.h"
+ 
+ #include "mtproto/details/mtproto_rsa_public_key.h"
++#include "mtproto/margelet_bootstrap.h"
+ #include "mtproto/mtproto_dc_options.h"
+ #include "mtproto/mtproto_auth_key.h"
+ #include "base/unixtime.h"
+@@ -235,6 +236,9 @@ SpecialConfigRequest::SpecialConfigRequest(
  	}
  	ranges::reverse(_attempts); // We go from last to first.
  
-+	if (qEnvironmentVariableIsEmpty("MARGELET_ALLOW_OFFICIAL_FALLBACK")) {
++	if (!MargeleT::LoadConfig().allowOfficialFallback) {
 +		return;
 +	}
  	sendNextRequest();
  }
  
+diff --git a/Telegram/SourceFiles/settings/settings_intro.cpp b/Telegram/SourceFiles/settings/settings_intro.cpp
+index 7f373a4f75..7cd530ade6 100644
+--- a/Telegram/SourceFiles/settings/settings_intro.cpp
++++ b/Telegram/SourceFiles/settings/settings_intro.cpp
+@@ -9,11 +9,19 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ 
+ #include "boxes/abstract_box.h"
+ #include "lang/lang_keys.h"
++#include "main/main_account.h"
++#include "mtproto/margelet_bootstrap.h"
++#include "mtproto/mtp_instance.h"
++#include "mtproto/mtproto_dc_options.h"
+ #include "settings/sections/settings_advanced.h"
+ #include "settings/sections/settings_chat.h"
+ #include "settings/sections/settings_main.h"
+ #include "settings/settings_codes.h"
++#include "settings/settings_common.h"
++#include "ui/layers/generic_box.h"
+ #include "ui/widgets/buttons.h"
++#include "ui/widgets/fields/input_field.h"
++#include "ui/widgets/labels.h"
+ #include "ui/widgets/scroll_area.h"
+ #include "ui/wrap/fade_wrap.h"
+ #include "ui/wrap/vertical_layout.h"
+@@ -23,6 +31,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ 
+ #include "styles/style_info.h"
+ #include "styles/style_layers.h"
++#include "styles/style_boxes.h"
++#include "styles/style_menu_icons.h"
+ #include "styles/style_settings.h"
+ 
+ namespace Settings {
+@@ -55,6 +65,120 @@ private:
+ 
+ };
+ 
++void ShowMargeleTServerBox(
++		not_null<Window::Controller*> window,
++		not_null<rpl::event_stream<QString>*> labelUpdates) {
++	window->show(Box([=](not_null<Ui::GenericBox*> box) {
++		box->setTitle(rpl::single(u"MargeleT Server"_q));
++		box->setWidth(st::boxWideWidth);
++
++		const auto cfg = MargeleT::LoadConfig();
++		const auto urlField = box->addRow(object_ptr<Ui::InputField>(
++			box,
++			st::defaultInputField,
++			Ui::InputField::Mode::NoNewlines,
++			rpl::single(u"Bootstrap URL (/servers.json)"_q)));
++		urlField->setText(cfg.bootstrapUrl);
++
++		box->addRow(
++			object_ptr<Ui::FlatLabel>(
++				box,
++				rpl::single(u"Active: "_q + MargeleT::ActiveServerLabel()),
++				st::boxDividerLabel),
++			st::boxRowPadding);
++
++		const auto listHolder = box->addRow(
++			object_ptr<Ui::VerticalLayout>(box),
++			QMargins());
++
++		struct State {
++			QPointer<Ui::VerticalLayout> list;
++		};
++		const auto state = box->lifetime().make_state<State>();
++
++		const auto populate = [=](bool fetchRemote) {
++			auto nextCfg = MargeleT::LoadConfig();
++			const auto entered = urlField->getLastText().trimmed();
++			if (!entered.isEmpty()) {
++				nextCfg.bootstrapUrl = entered;
++				MargeleT::SaveConfig(nextCfg);
++			}
++			const auto servers = fetchRemote
++				? MargeleT::FetchAllServers(nextCfg.bootstrapUrl)
++				: MargeleT::CachedServers();
++
++			delete state->list.data();
++			state->list = listHolder->add(
++				object_ptr<Ui::VerticalLayout>(listHolder));
++
++			for (const auto &srv : servers) {
++				const auto title = srv.name.isEmpty() ? srv.id : srv.name;
++				const auto subtitle = QString::fromStdString(srv.host)
++					+ u":%1 (DC %2)"_q.arg(srv.port).arg(srv.dcId);
++				const auto btn = AddButtonWithLabel(
++					state->list,
++					rpl::single(title),
++					rpl::single(subtitle),
++					st::settingsButtonNoIcon);
++				btn->addClickHandler([=] {
++					auto chosen = MargeleT::LoadConfig();
++					const auto u = urlField->getLastText().trimmed();
++					if (!u.isEmpty()) {
++						chosen.bootstrapUrl = u;
++					}
++					chosen.selectedServerId = srv.id;
++					MargeleT::SaveConfig(chosen);
++					window->account().mtp().dcOptions().constructFromBuiltIn();
++					window->account().mtp().restart();
++					labelUpdates->fire(MargeleT::ActiveServerLabel());
++					window->showToast(u"Switched server to "_q + title);
++					box->closeBox();
++				});
++			}
++			if (servers.empty()) {
++				state->list->add(
++					object_ptr<Ui::FlatLabel>(
++						state->list,
++						rpl::single(u"No servers loaded yet. Enter URL and click Save / Refresh."_q),
++						st::boxDividerLabel),
++					st::boxRowPadding);
++			}
++			listHolder->resizeToWidth(box->width());
++		};
++
++		populate(true);
++
++		const auto refresh = [=] {
++			populate(true);
++			labelUpdates->fire(MargeleT::ActiveServerLabel());
++			window->account().mtp().dcOptions().constructFromBuiltIn();
++			window->account().mtp().restart();
++		};
++		urlField->submits() | rpl::on_next(refresh, urlField->lifetime());
++		box->addButton(tr::lng_settings_save(), refresh);
++		box->addButton(tr::lng_cancel(), [=] { box->closeBox(); });
++		box->setFocusCallback([=] { urlField->setFocusFast(); });
++	}));
++}
++
++void SetupMargeleTServerButton(
++		not_null<Window::Controller*> window,
++		not_null<Ui::VerticalLayout*> container) {
++	const auto labelUpdates
++		= container->lifetime().make_state<rpl::event_stream<QString>>();
++	const auto button = AddButtonWithLabel(
++		container,
++		rpl::single(u"MargeleT Server"_q),
++		rpl::merge(
++			rpl::single(MargeleT::ActiveServerLabel()),
++			labelUpdates->events()),
++		st::settingsButton,
++		{ &st::menuIconNetwork });
++	button->addClickHandler([=] {
++		ShowMargeleTServerBox(window, labelUpdates);
++	});
++}
++
+ object_ptr<Ui::RpWidget> CreateIntroSettings(
+ 		QWidget *parent,
+ 		not_null<Window::Controller*> window) {
+@@ -64,6 +188,7 @@ object_ptr<Ui::RpWidget> CreateIntroSettings(
+ 	Ui::AddSkip(result);
+ 	SetupLanguageButton(window, result);
+ 	SetupConnectionType(window, &window->account(), result);
++	SetupMargeleTServerButton(window, result);
+ 	Ui::AddSkip(result);
+ 	if (HasUpdate()) {
+ 		Ui::AddDivider(result);
+diff --git a/Telegram/cmake/td_mtproto.cmake b/Telegram/cmake/td_mtproto.cmake
+index 79a0a3c76f..ac3df346c0 100644
+--- a/Telegram/cmake/td_mtproto.cmake
++++ b/Telegram/cmake/td_mtproto.cmake
+@@ -41,6 +41,8 @@ PRIVATE
+     mtproto/mtproto_concurrent_sender.h
+     mtproto/mtproto_config.cpp
+     mtproto/mtproto_config.h
++    mtproto/margelet_bootstrap.cpp
++    mtproto/margelet_bootstrap.h
+     mtproto/mtproto_dc_options.cpp
+     mtproto/mtproto_dc_options.h
+     mtproto/mtproto_dh_utils.cpp
+@@ -62,4 +64,6 @@ PUBLIC
+     tdesktop::td_scheme
+ PRIVATE
+     desktop-app::external_zlib
++    desktop-app::external_qt
++    desktop-app::external_openssl
+ )

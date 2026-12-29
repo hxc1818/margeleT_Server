@@ -18,12 +18,25 @@ struct ServerProfile {
 	bool testMode = false;
 };
 
-// FetchServers retrieves /servers.json from MARGELET_BOOTSTRAP_URL
-// (defaulting to http://127.0.0.1:8080/servers.json) with optional
-// Ed25519 signature verification via MARGELET_BOOTSTRAP_PUBKEY_BASE64.
+struct ClientConfig {
+	QString bootstrapUrl;
+	QString selectedServerId;
+	bool allowOfficialFallback = false;
+};
+
+ClientConfig LoadConfig();
+bool SaveConfig(const ClientConfig &cfg);
+
+// FetchAllServers queries the configured or overridden /servers.json URL
+// (falling back to local margelet_servers.json) without filtering by selected id.
+std::vector<ServerProfile> FetchAllServers(const QString &urlOverride = QString());
+
+// FetchServers returns the active servers (filtered by selectedServerId if set)
+// and updates CachedServers().
 std::vector<ServerProfile> FetchServers();
 
-// ActiveBootstrapURL returns the configured bootstrap endpoint.
+std::vector<ServerProfile> CachedServers();
 QString ActiveBootstrapURL();
+QString ActiveServerLabel();
 
 } // namespace MargeleT

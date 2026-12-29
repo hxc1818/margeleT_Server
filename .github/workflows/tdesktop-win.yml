@@ -4,24 +4,49 @@ on:
   workflow_dispatch:
     inputs:
       tdesktop_ref:
-        description: 'Upstream tdesktop tag or branch'
+        description: 'Upstream tdesktop tag, branch, or commit SHA'
         required: false
-        default: 'dev'
+        default: 'ee5819bf3913f9e61cb4135c07bb37f58798711e'
       bootstrap_url:
         description: 'Default MARGELET_BOOTSTRAP_URL compiled into defaults'
         required: false
         default: 'http://127.0.0.1:8080/servers.json'
+      only_cache:
+        description: 'Only warm ThirdParty + Libraries cache without compiling Telegram.exe'
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   build-windows:
     runs-on: windows-latest
-    env:
-      TBUILD: C:\TBuild
+    timeout-minutes: 360
     defaults:
       run:
         shell: cmd
     steps:
-      - uses: actions/checkout@v4
+      - name: Clean up preinstalled software
+        shell: pwsh
+        run: |
+          $before = (Get-PSDrive C).Free / 1GB
+          Get-Service docker -ErrorAction SilentlyContinue | Stop-Service -ErrorAction SilentlyContinue
+          wsl --shutdown 2> $null
+          Remove-Item "C:\Android\android-sdk", "C:\Program Files\dotnet", "C:\Miniconda", "C:\msys64", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", "$env:LOCALAPPDATA\Docker", "C:\ProgramData\DockerDesktop", "C:\Program Files\PostgreSQL", "C:\PostgreSQL", "C:\Program Files\MongoDB", "C:\Program Files\MySQL" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "C:\ghcup", "C:\cabal", "C:\Program Files\LLVM", "C:\vcpkg", "C:\tools\kotlinc", "C:\tools\php", "C:\tools\Apache24", "C:\tools\nginx-*", "C:\selenium", "C:\SeleniumWebDrivers", "C:\Program Files\R", "C:\Program Files (x86)\R", "C:\rtools*", "C:\Program Files\Google\Chrome*", "C:\Program Files (x86)\Google\Chrome*", "C:\Program Files\Mozilla Firefox*", "C:\ProgramData\Package Cache" -Recurse -Force -ErrorAction SilentlyContinue
+          Get-ChildItem "C:\ProgramData\Microsoft\VisualStudio\Packages" -Exclude _Instances -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item C:\hostedtoolcache\windows\Go*, C:\hostedtoolcache\windows\Ruby*, C:\hostedtoolcache\windows\PyPy*, C:\hostedtoolcache\windows\Java_*, C:\hostedtoolcache\windows\NuGet* -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host ('{0:N1} GB -> {1:N1} GB free' -f $before, ((Get-PSDrive C).Free / 1GB))
+          exit 0
+
+      - name: Prepare directories
+        run: |
+          mkdir %userprofile%\TBuild\Libraries
+          mklink /d %GITHUB_WORKSPACE%\TBuild %userprofile%\TBuild
+          echo TBUILD=%GITHUB_WORKSPACE%\TBuild>>%GITHUB_ENV%
+          echo LibrariesPath=%GITHUB_WORKSPACE%\TBuild\Libraries\win64>>%GITHUB_ENV%
+
+      - name: Checkout margeleT_Server
+        uses: actions/checkout@v4
         with:
           path: margeleT_Server
 
@@ -31,46 +56,96 @@ jobs:
           repository: telegramdesktop/tdesktop
           ref: ${{ inputs.tdesktop_ref }}
           submodules: recursive
-          path: tdesktop
+          path: ${{ env.TBUILD }}\tdesktop
+
+      - name: First set up
+        shell: bash
+        run: |
+          DOCPATH="$TBUILD/tdesktop/docs/building-win.md"
+          SDK="$(grep "SDK version" "$DOCPATH" | sed -r 's/.*\*\*(.*)\*\* SDK version.*/\1/')"
+          echo "SDK=$SDK" >> "$GITHUB_ENV"
+
+          sed -i '/CMAKE_${lang}_FLAGS_DEBUG_INIT/s/${_Zi}//' "$PROGRAMFILES"/CMake/share/cmake*/Modules/Platform/Windows-MSVC.cmake
+
+          echo "$(sha256sum "$TBUILD/tdesktop/Telegram/build/prepare/prepare.py" | awk '{ print $1 }')" >> CACHE_KEY.txt
+          echo "$SDK" >> CACHE_KEY.txt
+          echo "CACHE_KEY=$(sha256sum CACHE_KEY.txt | awk '{ print $1 }')" >> "$GITHUB_ENV"
 
       - name: Apply MargeleT Client Adaptation Patch
         shell: pwsh
         run: |
-          Copy-Item margeleT_Server\clients\tdesktop\margelet_bootstrap.h tdesktop\Telegram\SourceFiles\mtproto\margelet_bootstrap.h -Force
-          Copy-Item margeleT_Server\clients\tdesktop\margelet_bootstrap.cpp tdesktop\Telegram\SourceFiles\mtproto\margelet_bootstrap.cpp -Force
-          git -C tdesktop apply --ignore-whitespace ..\margeleT_Server\clients\tdesktop\patches\0001-margelet-custom-bootstrap-and-rsa.patch
+          $td = "$env:TBUILD\tdesktop"
+          Copy-Item "$env:GITHUB_WORKSPACE\margeleT_Server\clients\tdesktop\margelet_bootstrap.h" "$td\Telegram\SourceFiles\mtproto\margelet_bootstrap.h" -Force
+          Copy-Item "$env:GITHUB_WORKSPACE\margeleT_Server\clients\tdesktop\margelet_bootstrap.cpp" "$td\Telegram\SourceFiles\mtproto\margelet_bootstrap.cpp" -Force
+          $bootUrl = "${{ inputs.bootstrap_url }}"
+          if ($bootUrl -and $bootUrl -ne "http://127.0.0.1:8080/servers.json") {
+            $cpp = "$td\Telegram\SourceFiles\mtproto\margelet_bootstrap.cpp"
+            (Get-Content $cpp -Raw).Replace("http://127.0.0.1:8080/servers.json", $bootUrl) | Set-Content $cpp -NoNewline
+          }
+          git -C $td apply --ignore-whitespace "$env:GITHUB_WORKSPACE\margeleT_Server\clients\tdesktop\patches\0001-margelet-custom-bootstrap-and-rsa.patch"
 
-      - name: Setup MSVC x64
-        uses: ilammy/msvc-dev-cmd@v1
+      - uses: Eden-CI/msvc-dev-cmd@master
+        name: Native Tools Command Prompt
         with:
           arch: x64
+          sdk: ${{ env.SDK }}
+          toolset: '14.44'
 
-      - name: Cache ThirdParty Libraries
+      - name: NuGet sources
+        run: |
+          nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
+          nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
+
+      - name: ThirdParty cache
         uses: actions/cache@v4
         with:
-          path: ${{ env.TBUILD }}
-          key: win64-tdesktop-libs-${{ hashFiles('tdesktop/Telegram/build/prepare/prepare.py') }}
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: Windows-${{ runner.arch }}-third-party-${{ env.CACHE_KEY }}
+          restore-keys: Windows-${{ runner.arch }}-third-party-
+
+      - name: Libraries cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LibrariesPath }}
+          key: Windows-x64-libs-${{ env.CACHE_KEY }}
+          restore-keys: Windows-x64-libs-
 
       - name: Prepare tdesktop dependencies
         run: |
-          mkdir %TBUILD% 2>nul
-          mklink /d %GITHUB_WORKSPACE%\tdesktop\TBuild %TBUILD% 2>nul
-          cd %GITHUB_WORKSPACE%\tdesktop
-          call Telegram\build\prepare\win.bat skip-release silent
+          set CARGO_INCREMENTAL=0
+          %TBUILD%\tdesktop\Telegram\build\prepare\win.bat skip-release silent
+
+      - name: Free up some disk space
+        if: ${{ !inputs.only_cache }}
+        shell: bash
+        run: bash "$TBUILD/tdesktop/Telegram/build/libraries_prune.sh" "$LibrariesPath" tdesktop_rust/out -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' -o -path '*/src/wallet_engine/*'
 
       - name: Configure & Build Telegram.exe
+        if: ${{ !inputs.only_cache }}
         run: |
-          cd %GITHUB_WORKSPACE%\tdesktop\Telegram
+          cd %TBUILD%\tdesktop\Telegram
           call configure.bat ^
+            x64 ^
             -D TDESKTOP_API_ID=611335 ^
             -D TDESKTOP_API_HASH=d524b414d21f4d37f08684c1df41ac9c ^
+            -D CMAKE_CONFIGURATION_TYPES=Debug ^
+            -D CMAKE_COMPILE_WARNING_AS_ERROR=ON ^
+            -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= ^
             -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
-            -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON ^
-            -D CMAKE_CONFIGURATION_TYPES=Release
-          cmake --build ..\out --config Release --parallel
+            -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON
+          cmake --build ..\out --config Debug --parallel
+
+      - name: Stage artifact
+        if: ${{ !inputs.only_cache }}
+        run: |
+          mkdir %GITHUB_WORKSPACE%\artifact
+          copy %TBUILD%\tdesktop\out\Debug\Telegram.exe %GITHUB_WORKSPACE%\artifact\
+          if exist %TBUILD%\tdesktop\out\Debug\modules xcopy /e /i /y %TBUILD%\tdesktop\out\Debug\modules %GITHUB_WORKSPACE%\artifact\modules\
 
       - name: Upload Telegram Desktop Artifact
+        if: ${{ !inputs.only_cache }}
         uses: actions/upload-artifact@v4
         with:
           name: Telegram-Windows-MargeleT
-          path: tdesktop/out/Release/Telegram.exe
+          path: artifact\
+          retention-days: 7
