@@ -97,14 +97,16 @@ jobs:
           nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
 
       - name: ThirdParty cache
-        uses: actions/cache@v4
+        id: cache-third-party
+        uses: actions/cache/restore@v4
         with:
           path: ${{ env.TBUILD }}\ThirdParty
           key: Windows-${{ runner.arch }}-third-party-${{ env.CACHE_KEY }}
           restore-keys: Windows-${{ runner.arch }}-third-party-
 
       - name: Libraries cache
-        uses: actions/cache@v4
+        id: cache-libs
+        uses: actions/cache/restore@v4
         with:
           path: ${{ env.LibrariesPath }}
           key: Windows-x64-libs-${{ env.CACHE_KEY }}
@@ -116,16 +118,29 @@ jobs:
           %TBUILD%\tdesktop\Telegram\build\prepare\win.bat skip-release silent
 
       - name: Free up some disk space
-        if: ${{ !inputs.only_cache }}
         shell: bash
         run: bash "$TBUILD/tdesktop/Telegram/build/libraries_prune.sh" "$LibrariesPath" tdesktop_rust/out -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' -o -path '*/src/wallet_engine/*'
+
+      - name: Save ThirdParty cache
+        if: steps.cache-third-party.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: Windows-${{ runner.arch }}-third-party-${{ env.CACHE_KEY }}
+
+      - name: Save Libraries cache
+        if: steps.cache-libs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.LibrariesPath }}
+          key: Windows-x64-libs-${{ env.CACHE_KEY }}
 
       - name: Configure & Build Telegram.exe
         if: ${{ !inputs.only_cache }}
         run: |
           cd %TBUILD%\tdesktop\Telegram
           call configure.bat ^
-            x64 ^
+            -G "Ninja Multi-Config" ^
             -D TDESKTOP_API_ID=611335 ^
             -D TDESKTOP_API_HASH=d524b414d21f4d37f08684c1df41ac9c ^
             -D CMAKE_CONFIGURATION_TYPES=Debug ^
@@ -133,7 +148,7 @@ jobs:
             -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= ^
             -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
             -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON
-          cmake --build ..\out --config Debug --parallel
+          cmake --build ..\out --config Debug --target Telegram -- -j 2
 
       - name: Stage artifact
         if: ${{ !inputs.only_cache }}
