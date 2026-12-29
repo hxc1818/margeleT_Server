@@ -96,7 +96,7 @@
      void setUserId(int64_t userId);
 --- a/TMessagesProj/jni/tgnet/ConnectionsManager.cpp
 +++ b/TMessagesProj/jni/tgnet/ConnectionsManager.cpp
-@@ -3732,6 +3732,28 @@
+@@ -3732,6 +3732,27 @@
      });
  }
  
@@ -115,9 +115,8 @@
 +        datacenter->resetAddressAndPortNum();
 +        currentDatacenterId = datacenterId;
 +        saveConfig();
-+        if (datacenter->isHandshakingAny()) {
-+            datacenter->beginHandshake(HandshakeTypeCurrent, true);
-+        }
++        // Do NOT call beginHandshake() while an old socket/req_pq may still be in flight;
++        // updateDcSettings() establishes a clean connection on the replaced address.
 +        updateDcSettings(datacenterId, false, false);
 +    });
 +}

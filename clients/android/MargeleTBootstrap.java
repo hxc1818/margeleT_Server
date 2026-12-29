@@ -34,6 +34,7 @@ public class MargeleTBootstrap {
 
     private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor();
     private static final List<ServerEntry> CACHED_SERVERS = new ArrayList<>();
+    private static final java.util.Map<Integer, String> LAST_APPLIED = new java.util.HashMap<>();
 
     public static final class ServerEntry {
         public String id;
@@ -188,6 +189,13 @@ public class MargeleTBootstrap {
         ServerEntry active = pickActiveServer(getCachedServers());
         if (active == null) {
             return;
+        }
+        String sig = active.dcId + ":" + active.host + ":" + active.port + ":" + active.rsaFingerprint;
+        synchronized (LAST_APPLIED) {
+            if (sig.equals(LAST_APPLIED.get(account))) {
+                return;
+            }
+            LAST_APPLIED.put(account, sig);
         }
         try {
             ConnectionsManager.native_setMargeleTServer(

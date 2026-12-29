@@ -231,10 +231,14 @@ index 79a0a3c76f..ac3df346c0 100644
      mtproto/mtproto_dc_options.cpp
      mtproto/mtproto_dc_options.h
      mtproto/mtproto_dh_utils.cpp
-@@ -62,4 +64,6 @@ PUBLIC
+@@ -62,4 +64,10 @@ PUBLIC
      tdesktop::td_scheme
  PRIVATE
      desktop-app::external_zlib
 +    desktop-app::external_qt
 +    desktop-app::external_openssl
  )
++
++if (WIN32)
++    target_link_libraries(td_mtproto PRIVATE dnsapi)
++endif()
