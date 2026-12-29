@@ -129,8 +129,8 @@ log_nodes("server_dialog", nodes)
 
 def pick_server(ns):
     for n in ns:
-        if n["cls"] == "android.widget.TextView" and (
-            "127.0.0.1" in n["text"] or "local server" in n["text"].lower() or "(dc " in n["text"].lower()
+        if n["cls"] == "android.widget.TextView" and not n["text"].startswith("Active:") and (
+            "(dc " in n["text"].lower() or " — " in n["text"]
         ):
             return n
     return None
