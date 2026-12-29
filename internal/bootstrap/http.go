@@ -28,6 +28,12 @@ type ServerListResponse struct {
 // NewHandler serves GET /servers.json (with optional Ed25519 signature header) and GET /healthz.
 func NewHandler(entries []ServerEntry, signingKey ed25519.PrivateKey) http.Handler {
 	mux := http.NewServeMux()
+	Mount(mux, entries, signingKey)
+	return mux
+}
+
+// Mount attaches /servers.json and /healthz handlers to an existing ServeMux.
+func Mount(mux *http.ServeMux, entries []ServerEntry, signingKey ed25519.PrivateKey) {
 	payload, _ := json.MarshalIndent(ServerListResponse{
 		Version: 1,
 		Servers: entries,
@@ -52,6 +58,4 @@ func NewHandler(entries []ServerEntry, signingKey ed25519.PrivateKey) http.Handl
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
-
-	return mux
 }

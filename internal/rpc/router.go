@@ -12,6 +12,7 @@ import (
 	"github.com/hxc1818/margeleT_Server/internal/bus"
 	"github.com/hxc1818/margeleT_Server/internal/config"
 	"github.com/hxc1818/margeleT_Server/internal/store"
+	"github.com/hxc1818/margeleT_Server/pkg/calls"
 	"github.com/hxc1818/margeleT_Server/pkg/mtproto/session"
 	"github.com/hxc1818/margeleT_Server/pkg/tl"
 )
@@ -50,6 +51,8 @@ type Router struct {
 	blob       blob.BlobStore
 	bus        *bus.EventBus
 	ai         *ai.Client
+	reflector  *calls.Reflector
+	sfu        *calls.SFU
 	codeSender CodeSender
 	logger     *log.Logger
 	handlers   map[uint32]registeredHandler
@@ -70,6 +73,7 @@ func NewRouter(cfg *config.Config, st *store.Store, bs blob.BlobStore, eb *bus.E
 		blob:       bs,
 		bus:        eb,
 		ai:         ai.NewClientFromEnv(),
+		sfu:        calls.NewSFU(),
 		codeSender: cs,
 		logger:     logger,
 		handlers:   make(map[uint32]registeredHandler),
@@ -97,7 +101,18 @@ func NewRouter(cfg *config.Config, st *store.Store, bs blob.BlobStore, eb *bus.E
 	r.registerMessagesSecret()
 	r.registerMessagesSocial()
 	r.registerMessagesExt()
+	r.registerPhone()
+	r.registerPayments()
+	r.registerWallet()
+	r.registerBots()
+	r.registerAicompose()
+	r.registerSmsjobs()
 	return r
+}
+
+// SetReflector attaches a running UDP media reflector for 1:1 VoIP call connections.
+func (r *Router) SetReflector(ref *calls.Reflector) {
+	r.reflector = ref
 }
 
 func (r *Router) register(proto tl.Function, fn HandlerFunc) {

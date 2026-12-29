@@ -16,10 +16,12 @@ import (
 
 	"github.com/hxc1818/margeleT_Server/internal/blob"
 	"github.com/hxc1818/margeleT_Server/internal/bootstrap"
+	"github.com/hxc1818/margeleT_Server/internal/botapi"
 	"github.com/hxc1818/margeleT_Server/internal/bus"
 	"github.com/hxc1818/margeleT_Server/internal/config"
 	"github.com/hxc1818/margeleT_Server/internal/rpc"
 	"github.com/hxc1818/margeleT_Server/internal/store"
+	"github.com/hxc1818/margeleT_Server/pkg/calls"
 	"github.com/hxc1818/margeleT_Server/pkg/mtproto/crypto"
 	"github.com/hxc1818/margeleT_Server/pkg/mtproto/session"
 	"github.com/hxc1818/margeleT_Server/pkg/mtproto/transport"
@@ -66,10 +68,19 @@ func main() {
 
 	eb := bus.NewEventBus()
 	router := rpc.NewRouter(cfg, st, bs, eb, &rpc.LogCodeSender{Logger: logger}, logger)
+	ref, refErr := calls.StartReflector(":32000")
+	if refErr != nil {
+		ref, refErr = calls.StartReflector(":0")
+	}
+	if refErr == nil && ref != nil {
+		defer ref.Close()
+		router.SetReflector(ref)
+	}
 	cov := router.Coverage()
 
 	_, edPriv, _ := ed25519.GenerateKey(rand.Reader)
-	httpHandler := bootstrap.NewHandler([]bootstrap.ServerEntry{
+	mux := http.NewServeMux()
+	bootstrap.Mount(mux, []bootstrap.ServerEntry{
 		{
 			ID:             "local-dc2",
 			Name:           cfg.ServerName,
@@ -81,8 +92,9 @@ func main() {
 			TestMode:       cfg.TestMode,
 		},
 	}, edPriv)
+	botapi.NewServer(st, eb).Mount(mux)
 
-	httpSrv := &http.Server{Addr: cfg.BootstrapAddr, Handler: httpHandler}
+	httpSrv := &http.Server{Addr: cfg.BootstrapAddr, Handler: mux}
 	httpLn, err := net.Listen("tcp", cfg.BootstrapAddr)
 	if err != nil {
 		logger.Fatalf("listen bootstrap http %s: %v", cfg.BootstrapAddr, err)
@@ -121,6 +133,10 @@ func main() {
 	fmt.Printf("\n=== margeleT_Server (Layer 237) ===\n")
 	fmt.Printf("MTProto TCP  : %s (advertise %s:%d, DC %d)\n", cfg.MTProtoAddr, cfg.AdvertiseHost, cfg.AdvertisePort, cfg.DCID)
 	fmt.Printf("Bootstrap    : http://%s/servers.json\n", cfg.BootstrapAddr)
+	fmt.Printf("Bot API HTTP : http://%s/bot<token>/<method>\n", cfg.BootstrapAddr)
+	if ref != nil {
+		fmt.Printf("UDP Reflector: %s:%d\n", cfg.AdvertiseHost, ref.Port())
+	}
 	fmt.Printf("RSA Keyprint : %d (0x%016x)\n", rsaKey.Fingerprint, uint64(rsaKey.Fingerprint))
 	fmt.Printf("RPC Coverage : %d / %d methods implemented\n\n", cov.Implemented, cov.Total)
 

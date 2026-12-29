@@ -26,14 +26,17 @@ import (
 
 	"github.com/hxc1818/margeleT_Server/internal/blob"
 	"github.com/hxc1818/margeleT_Server/internal/bootstrap"
+	"github.com/hxc1818/margeleT_Server/internal/botapi"
 	"github.com/hxc1818/margeleT_Server/internal/bus"
 	"github.com/hxc1818/margeleT_Server/internal/config"
 	"github.com/hxc1818/margeleT_Server/internal/rpc"
 	"github.com/hxc1818/margeleT_Server/internal/store"
+	"github.com/hxc1818/margeleT_Server/pkg/calls"
 	"github.com/hxc1818/margeleT_Server/pkg/mtproto/crypto"
 	"github.com/hxc1818/margeleT_Server/pkg/mtproto/session"
 	"github.com/hxc1818/margeleT_Server/pkg/mtproto/transport"
 	"github.com/hxc1818/margeleT_Server/pkg/tl"
+	"github.com/pion/webrtc/v4"
 )
 
 type captureCodeSender struct {
@@ -383,9 +386,15 @@ func TestMTProtoEndToEnd(t *testing.T) {
 	eb := bus.NewEventBus()
 	codes := &captureCodeSender{codes: make(map[string]string)}
 	router := rpc.NewRouter(cfg, st, bs, eb, codes, log.New(io.Discard, "", 0))
+	ref, err := calls.StartReflector("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("StartReflector: %v", err)
+	}
+	defer ref.Close()
+	router.SetReflector(ref)
 
 	cov := router.Coverage()
-	if cov.Total != 913 || cov.Implemented < 95 {
+	if cov.Total != 913 || cov.Implemented != cov.Total {
 		t.Fatalf("unexpected RPC coverage: %d / %d", cov.Implemented, cov.Total)
 	}
 
@@ -411,7 +420,8 @@ func TestMTProtoEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	httpSrv := httptest.NewServer(bootstrap.NewHandler([]bootstrap.ServerEntry{
+	httpMux := http.NewServeMux()
+	bootstrap.Mount(httpMux, []bootstrap.ServerEntry{
 		{
 			ID:             "e2e-dc2",
 			Name:           cfg.ServerName,
@@ -421,7 +431,9 @@ func TestMTProtoEndToEnd(t *testing.T) {
 			RSAPublicKey:   rsaKey.PublicPEM,
 			RSAFingerprint: rsaKey.Fingerprint,
 		},
-	}, edPriv))
+	}, edPriv)
+	botapi.NewServer(st, eb).Mount(httpMux)
+	httpSrv := httptest.NewServer(httpMux)
 	defer httpSrv.Close()
 
 	// 1. Bootstrap server discovery + Ed25519 signature check
@@ -901,5 +913,181 @@ func TestMTProtoEndToEnd(t *testing.T) {
 	topics := topicsObj.(*tl.MessagesForumTopics)
 	if topics.Count != 1 || topics.Topics[0].(*tl.ForumTopic).Title != "General" {
 		t.Fatalf("unexpected forum topics: %+v", topics)
+	}
+
+	// 10. Stage C: 1:1 VoIP Reflector Call, Pion WebRTC Group Call SFU, Stars/Payments, Wallet, AI Compose, SMS Jobs, Bots & HTTP Bot API
+	callCfgObj, err := cliA.Invoke(&tl.PhoneGetCallConfigRequest{})
+	if err != nil {
+		t.Fatalf("phone.getCallConfig: %v", err)
+	}
+	if callCfgObj.(*tl.DataJSON).Data == "" {
+		t.Fatalf("expected non-empty phone call config JSON")
+	}
+
+	proto := &tl.PhoneCallProtocol{UdpP2p: true, UdpReflector: true, MinLayer: 65, MaxLayer: 92, LibraryVersions: []string{"5.0.0"}}
+	reqCallObj, err := cliA.Invoke(&tl.PhoneRequestCallRequest{
+		UserId:   &tl.InputUser{UserId: bob.Id, AccessHash: *bob.AccessHash},
+		RandomId: 5511,
+		GAHash:   make([]byte, 32),
+		Protocol: proto,
+	})
+	if err != nil {
+		t.Fatalf("phone.requestCall: %v", err)
+	}
+	pcWait := reqCallObj.(*tl.PhonePhoneCall).PhoneCall.(*tl.PhoneCallWaiting)
+	if _, err := cliB.Invoke(&tl.PhoneAcceptCallRequest{
+		Peer:     &tl.InputPhoneCall{Id: pcWait.Id, AccessHash: pcWait.AccessHash},
+		GB:       []byte{1, 2, 3, 4},
+		Protocol: proto,
+	}); err != nil {
+		t.Fatalf("phone.acceptCall: %v", err)
+	}
+	confCallObj, err := cliA.Invoke(&tl.PhoneConfirmCallRequest{
+		Peer:           &tl.InputPhoneCall{Id: pcWait.Id, AccessHash: pcWait.AccessHash},
+		GA:             []byte{5, 6, 7, 8},
+		KeyFingerprint: 12345678,
+		Protocol:       proto,
+	})
+	if err != nil {
+		t.Fatalf("phone.confirmCall: %v", err)
+	}
+	activeCall := confCallObj.(*tl.PhonePhoneCall).PhoneCall.(*tl.PhoneCall)
+	if len(activeCall.Connections) == 0 || activeCall.Connections[0].(*tl.PhoneConnection).Port != int32(ref.Port()) {
+		t.Fatalf("expected reflector port %d on PhoneConnection, got %+v", ref.Port(), activeCall.Connections)
+	}
+	if _, err := cliA.Invoke(&tl.PhoneDiscardCallRequest{
+		Peer:     &tl.InputPhoneCall{Id: pcWait.Id, AccessHash: pcWait.AccessHash},
+		Duration: 5,
+		Reason:   &tl.PhoneCallDiscardReasonHangup{},
+	}); err != nil {
+		t.Fatalf("phone.discardCall: %v", err)
+	}
+
+	// Group call + live WebRTC SDP offer -> SFU answer + RTMP URL
+	gcUpdObj, err := cliA.Invoke(&tl.PhoneCreateGroupCallRequest{
+		Peer:       &tl.InputPeerChannel{ChannelId: ch.Id, AccessHash: *ch.AccessHash},
+		RandomId:   5522,
+		Title:      tl.Ptr("Live Stream"),
+		RtmpStream: true,
+	})
+	if err != nil {
+		t.Fatalf("phone.createGroupCall: %v", err)
+	}
+	gc := gcUpdObj.(*tl.Updates).Updates[0].(*tl.UpdateGroupCall).Call.(*tl.GroupCall)
+	clientPC, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientPC.Close()
+	_, _ = clientPC.CreateDataChannel("audio", nil)
+	offer, err := clientPC.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offerPayload, _ := json.Marshal(map[string]string{"type": offer.Type.String(), "sdp": offer.SDP})
+	joinObj, err := cliA.Invoke(&tl.PhoneJoinGroupCallRequest{
+		Call:   &tl.InputGroupCall{Id: gc.Id, AccessHash: gc.AccessHash},
+		JoinAs: &tl.InputPeerSelf{},
+		Params: &tl.DataJSON{Data: string(offerPayload)},
+	})
+	if err != nil {
+		t.Fatalf("phone.joinGroupCall: %v", err)
+	}
+	connUpd := joinObj.(*tl.Updates).Updates[0].(*tl.UpdateGroupCallConnection)
+	var ansMap map[string]any
+	_ = json.Unmarshal([]byte(connUpd.Params.(*tl.DataJSON).Data), &ansMap)
+	if ansMap["type"] != "answer" || ansMap["sdp"] == "" {
+		t.Fatalf("expected WebRTC SDP answer from SFU, got %+v", ansMap)
+	}
+	if _, err := cliA.Invoke(&tl.PhoneGetGroupCallStreamRtmpUrlRequest{
+		Peer:   &tl.InputPeerChannel{ChannelId: ch.Id, AccessHash: *ch.AccessHash},
+		Revoke: &tl.BoolFalse{},
+	}); err != nil {
+		t.Fatalf("phone.getGroupCallStreamRtmpUrl: %v", err)
+	}
+	if _, err := cliA.Invoke(&tl.PhoneDiscardGroupCallRequest{
+		Call: &tl.InputGroupCall{Id: gc.Id, AccessHash: gc.AccessHash},
+	}); err != nil {
+		t.Fatalf("phone.discardGroupCall: %v", err)
+	}
+
+	// Stars, Payments, Wallet, AI Compose, SMS Jobs
+	starsBeforeObj, err := cliA.Invoke(&tl.PaymentsGetStarsStatusRequest{Peer: &tl.InputPeerSelf{}})
+	if err != nil {
+		t.Fatalf("payments.getStarsStatus: %v", err)
+	}
+	balBefore := starsBeforeObj.(*tl.PaymentsStarsStatus).Balance.(*tl.StarsAmount).Amount
+	if _, err := cliA.Invoke(&tl.PaymentsSendStarsFormRequest{FormId: 1, Invoice: &tl.InputInvoiceSlug{Slug: "test"}}); err != nil {
+		t.Fatalf("payments.sendStarsForm: %v", err)
+	}
+	starsAfterObj, err := cliA.Invoke(&tl.PaymentsGetStarsStatusRequest{Peer: &tl.InputPeerSelf{}})
+	if err != nil {
+		t.Fatalf("payments.getStarsStatus after: %v", err)
+	}
+	balAfter := starsAfterObj.(*tl.PaymentsStarsStatus).Balance.(*tl.StarsAmount).Amount
+	if balAfter != balBefore-50 {
+		t.Fatalf("expected Stars debit 50 (%d -> %d), got %d", balBefore, balBefore-50, balAfter)
+	}
+	if _, err := cliA.Invoke(&tl.PaymentsGetStarGiftsRequest{Hash: 0}); err != nil {
+		t.Fatalf("payments.getStarGifts: %v", err)
+	}
+
+	walletObj, err := cliA.Invoke(&tl.WalletGetStateRequest{})
+	if err != nil {
+		t.Fatalf("wallet.getState: %v", err)
+	}
+	if walletObj.(*tl.WalletState).Balance <= 0 {
+		t.Fatalf("expected positive default TON balance, got %+v", walletObj)
+	}
+	if _, err := cliA.Invoke(&tl.ToncenterGetStreamingUrlRequest{}); err != nil {
+		t.Fatalf("toncenter.getStreamingUrl: %v", err)
+	}
+	if _, err := cliA.Invoke(&tl.AicomposeCreateToneRequest{EmojiId: 1, Title: "Crisp", Prompt: "Short"}); err != nil {
+		t.Fatalf("aicompose.createTone: %v", err)
+	}
+	if _, err := cliA.Invoke(&tl.SmsjobsGetStatusRequest{}); err != nil {
+		t.Fatalf("smsjobs.getStatus: %v", err)
+	}
+
+	// Bots RPC + live HTTP Bot API gateway (/bot<token>/getMe + sendMessage)
+	botUserObj, err := cliA.Invoke(&tl.BotsCreateBotRequest{
+		Name:      "MargeleT Echo Bot",
+		Username:  "margelet_echo_bot",
+		ManagerId: &tl.InputUserSelf{},
+	})
+	if err != nil {
+		t.Fatalf("bots.createBot: %v", err)
+	}
+	botUser := botUserObj.(*tl.User)
+	tokObj, err := cliA.Invoke(&tl.BotsExportBotTokenRequest{
+		Bot:    &tl.InputUser{UserId: botUser.Id, AccessHash: *botUser.AccessHash},
+		Revoke: &tl.BoolFalse{},
+	})
+	if err != nil {
+		t.Fatalf("bots.exportBotToken: %v", err)
+	}
+	botToken := tokObj.(*tl.BotsExportedBotToken).Token
+
+	getMeResp, err := http.Get(fmt.Sprintf("%s/bot%s/getMe", httpSrv.URL, botToken))
+	if err != nil {
+		t.Fatalf("HTTP Bot API getMe: %v", err)
+	}
+	var getMeJSON map[string]any
+	_ = json.NewDecoder(getMeResp.Body).Decode(&getMeJSON)
+	getMeResp.Body.Close()
+	if getMeJSON["ok"] != true {
+		t.Fatalf("HTTP Bot API getMe not ok: %+v", getMeJSON)
+	}
+
+	sendPayload, _ := json.Marshal(map[string]any{"chat_id": alice.Id, "text": "Hello from HTTP Bot API!"})
+	botSendResp, err := http.Post(fmt.Sprintf("%s/bot%s/sendMessage", httpSrv.URL, botToken), "application/json", bytes.NewReader(sendPayload))
+	if err != nil {
+		t.Fatalf("HTTP Bot API sendMessage: %v", err)
+	}
+	var sendJSON map[string]any
+	_ = json.NewDecoder(botSendResp.Body).Decode(&sendJSON)
+	botSendResp.Body.Close()
+	if sendJSON["ok"] != true {
+		t.Fatalf("HTTP Bot API sendMessage not ok: %+v", sendJSON)
 	}
 }

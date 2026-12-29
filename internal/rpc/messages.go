@@ -437,6 +437,10 @@ func (r *Router) deliverMessage(
 			}
 		}
 
+		if targetUser.IsBot || targetUser.Username != nil {
+			r.handleBotMessageDelivery(ctx, uid, targetUser, text, senderRes.Msg.MsgID)
+		}
+
 		return &tl.Updates{
 			Updates: []tl.UpdateClass{
 				&tl.UpdateMessageID{Id: senderRes.Msg.MsgID, RandomId: randomID},
