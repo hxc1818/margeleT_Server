@@ -1,0 +1,76 @@
+name: Telegram Desktop (Windows MSVC + MargeleT Patch)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tdesktop_ref:
+        description: 'Upstream tdesktop tag or branch'
+        required: false
+        default: 'dev'
+      bootstrap_url:
+        description: 'Default MARGELET_BOOTSTRAP_URL compiled into defaults'
+        required: false
+        default: 'http://127.0.0.1:8080/servers.json'
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    env:
+      TBUILD: C:\TBuild
+    defaults:
+      run:
+        shell: cmd
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: margeleT_Server
+
+      - name: Checkout tdesktop
+        uses: actions/checkout@v4
+        with:
+          repository: telegramdesktop/tdesktop
+          ref: ${{ inputs.tdesktop_ref }}
+          submodules: recursive
+          path: tdesktop
+
+      - name: Apply MargeleT Client Adaptation Patch
+        shell: pwsh
+        run: |
+          Copy-Item margeleT_Server\clients\tdesktop\margelet_bootstrap.h tdesktop\Telegram\SourceFiles\mtproto\margelet_bootstrap.h -Force
+          Copy-Item margeleT_Server\clients\tdesktop\margelet_bootstrap.cpp tdesktop\Telegram\SourceFiles\mtproto\margelet_bootstrap.cpp -Force
+          git -C tdesktop apply --ignore-whitespace ..\margeleT_Server\clients\tdesktop\patches\0001-margelet-custom-bootstrap-and-rsa.patch
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache ThirdParty Libraries
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.TBUILD }}
+          key: win64-tdesktop-libs-${{ hashFiles('tdesktop/Telegram/build/prepare/prepare.py') }}
+
+      - name: Prepare tdesktop dependencies
+        run: |
+          mkdir %TBUILD% 2>nul
+          mklink /d %GITHUB_WORKSPACE%\tdesktop\TBuild %TBUILD% 2>nul
+          cd %GITHUB_WORKSPACE%\tdesktop
+          call Telegram\build\prepare\win.bat skip-release silent
+
+      - name: Configure & Build Telegram.exe
+        run: |
+          cd %GITHUB_WORKSPACE%\tdesktop\Telegram
+          call configure.bat ^
+            -D TDESKTOP_API_ID=611335 ^
+            -D TDESKTOP_API_HASH=d524b414d21f4d37f08684c1df41ac9c ^
+            -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
+            -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON ^
+            -D CMAKE_CONFIGURATION_TYPES=Release
+          cmake --build ..\out --config Release --parallel
+
+      - name: Upload Telegram Desktop Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Telegram-Windows-MargeleT
+          path: tdesktop/out/Release/Telegram.exe

@@ -1,0 +1,30 @@
+# Reference patch blueprint for DrKLO/Telegram native tgnet & BuildVars
+# Target files:
+#   - TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
+#   - TMessagesProj/jni/tgnet/Handshake.cpp
+#   - TMessagesProj/jni/tgnet/ConnectionsManager.cpp
+
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
+@@ -12,6 +12,8 @@ public class BuildVars {
+     public static boolean DEBUG_VERSION = true;
+     public static boolean LOGS_ENABLED = true;
+     public static boolean USE_CLOUD_STRINGS = true;
++    public static String MARGELET_BOOTSTRAP_URL = "http://127.0.0.1:8080/servers.json";
++    public static String MARGELET_DYNAMIC_RSA_PEM = "";
+     public static int APP_ID = 611335;
+     public static String APP_HASH = "d524b414d21f4d37f08684c1df41ac9c";
+
+--- a/TMessagesProj/jni/tgnet/ConnectionsManager.cpp
++++ b/TMessagesProj/jni/tgnet/ConnectionsManager.cpp
+@@ -1,6 +1,10 @@
+ // Hook point: ConnectionsManager::init / fillDatacenters
+ // Clear official hard-coded 149.154.* datacenters when MARGELET bootstrap entries are supplied
+ // and call addDatacenterAddress(dcId, host, port) for each entry returned by GET /servers.json.
+
+--- a/TMessagesProj/jni/tgnet/Handshake.cpp
++++ b/TMessagesProj/jni/tgnet/Handshake.cpp
+@@ -1,6 +1,9 @@
+ // Hook point: Handshake::loadPublicKey(uint64_t fingerprint)
+ // Match rsa_fingerprint returned from /servers.json and parse rsa_public_key_pem via PEM_read_bio_RSAPublicKey
+ // before falling back to compiled-in keys.

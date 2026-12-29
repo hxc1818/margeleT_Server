@@ -1,0 +1,59 @@
+--- a/Telegram/cmake/td_mtproto.cmake
++++ b/Telegram/cmake/td_mtproto.cmake
+@@ -43,6 +43,8 @@
+     mtproto/mtproto_config.h
+     mtproto/mtproto_dc_options.cpp
+     mtproto/mtproto_dc_options.h
++    mtproto/margelet_bootstrap.cpp
++    mtproto/margelet_bootstrap.h
+     mtproto/mtproto_dh_utils.cpp
+     mtproto/mtproto_dh_utils.h
+     mtproto/mtproto_pch.h
+--- a/Telegram/SourceFiles/mtproto/mtproto_dc_options.cpp
++++ b/Telegram/SourceFiles/mtproto/mtproto_dc_options.cpp
+@@ -8,6 +8,7 @@
+ #include "mtproto/mtproto_dc_options.h"
+ 
+ #include "mtproto/details/mtproto_rsa_public_key.h"
++#include "mtproto/margelet_bootstrap.h"
+ #include "mtproto/facade.h"
+ #include "mtproto/connection_tcp.h"
+ #include "storage/serialize_common.h"
+@@ -168,6 +169,25 @@
+ 	_data.clear();
+ 
+ 	readBuiltInPublicKeys();
++
++	const auto margeletServers = MargeleT::FetchServers();
++	if (!margeletServers.empty()) {
++		for (const auto &srv : margeletServers) {
++			if (!srv.rsaPublicKeyPem.isEmpty()) {
++				auto parsed = RSAPublicKey(bytes::make_span(
++					srv.rsaPublicKeyPem.constData(),
++					srv.rsaPublicKeyPem.size()));
++				if (parsed.valid()) {
++					_publicKeys.emplace(parsed.fingerprint(), std::move(parsed));
++				}
++			}
++			applyOneGuarded(srv.dcId, Flag::f_static | 0, srv.host, srv.port, {});
++		}
++		return;
++	}
++	if (qEnvironmentVariableIsEmpty("MARGELET_ALLOW_OFFICIAL_FALLBACK")) {
++		return;
++	}
+ 
+ 	const auto list = isTestMode()
+ 		? gsl::make_span(kBuiltInDcsTest)
+--- a/Telegram/SourceFiles/mtproto/special_config_request.cpp
++++ b/Telegram/SourceFiles/mtproto/special_config_request.cpp
+@@ -235,6 +235,9 @@
+ 	}
+ 	ranges::reverse(_attempts); // We go from last to first.
+ 
++	if (qEnvironmentVariableIsEmpty("MARGELET_ALLOW_OFFICIAL_FALLBACK")) {
++		return;
++	}
+ 	sendNextRequest();
+ }
+ 
