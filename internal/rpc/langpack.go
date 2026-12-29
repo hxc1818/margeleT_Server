@@ -33,6 +33,7 @@ var builtInLanguages = []tl.LangPackLanguageClass{
 func (r *Router) registerLangpack() {
 	r.register(&tl.LangpackGetLangPackRequest{}, r.langpackGetLangPack)
 	r.register(&tl.LangpackGetLanguagesRequest{}, r.langpackGetLanguages)
+	r.register(&tl.LegacyLangpackGetLanguagesRequest{}, r.langpackGetLanguages)
 	r.register(&tl.LangpackGetLanguageRequest{}, r.langpackGetLanguage)
 	r.register(&tl.LangpackGetStringsRequest{}, r.langpackGetStrings)
 	r.register(&tl.LangpackGetDifferenceRequest{}, r.langpackGetDifference)

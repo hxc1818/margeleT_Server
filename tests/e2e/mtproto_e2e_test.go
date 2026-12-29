@@ -497,14 +497,17 @@ func TestMTProtoEndToEnd(t *testing.T) {
 		if len(code) != 5 {
 			t.Fatalf("expected 5-digit code for %s, got %q", normPhone, code)
 		}
-		// SignIn before signup should return PHONE_NUMBER_UNOCCUPIED
-		_, err = cli.Invoke(&tl.AuthSignInRequest{
+		// SignIn before signup should return auth.authorizationSignUpRequired without consuming phone_code_hash
+		signInObj, err := cli.Invoke(&tl.AuthSignInRequest{
 			PhoneNumber:   phone,
 			PhoneCodeHash: sent.PhoneCodeHash,
 			PhoneCode:     tl.Ptr(code),
 		})
-		if err == nil {
-			t.Fatalf("expected PHONE_NUMBER_UNOCCUPIED")
+		if err != nil {
+			t.Fatalf("expected auth.authorizationSignUpRequired without error, got: %v", err)
+		}
+		if _, ok := signInObj.(*tl.AuthAuthorizationSignUpRequired); !ok {
+			t.Fatalf("expected *tl.AuthAuthorizationSignUpRequired, got %T", signInObj)
 		}
 		authObj, err := cli.Invoke(&tl.AuthSignUpRequest{
 			PhoneNumber:   phone,
@@ -528,6 +531,15 @@ func TestMTProtoEndToEnd(t *testing.T) {
 
 	alice := registerUser(cliA, "+15550001001", "Alice", "Tester", "alice")
 	bob := registerUser(cliB, "+15550001002", "Bob", "Tester", "bob")
+
+	// Verify Android legacy parameterless langpack.getLanguages#0x800fd57d round-trip
+	legacyLangObj, err := cliA.Invoke(&tl.LegacyLangpackGetLanguagesRequest{})
+	if err != nil {
+		t.Fatalf("legacy langpack.getLanguages: %v", err)
+	}
+	if vec, ok := legacyLangObj.(*tl.VectorObject[tl.Object]); !ok || len(vec.Items) == 0 {
+		t.Fatalf("expected non-empty VectorObject of languages, got %T", legacyLangObj)
+	}
 
 	// Resolve Bob's username from Alice
 	resObj, err := cliA.Invoke(&tl.ContactsResolveUsernameRequest{Username: "bob"})

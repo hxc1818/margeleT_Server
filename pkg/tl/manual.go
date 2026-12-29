@@ -7,13 +7,29 @@ import (
 	"io"
 )
 
+// LegacyLangpackGetLanguagesID is the Android parameterless langpack.getLanguages#800fd57d constructor ID.
+const LegacyLangpackGetLanguagesID uint32 = 0x800fd57d
+
 // ManualConstructors holds MTProto core container constructors parsed manually.
 var ManualConstructors = map[uint32]func() Object{
-	MsgContainerID:      func() Object { return &MsgContainer{} },
-	MsgCopyID:           func() Object { return &MsgCopy{} },
-	GzipPackedID:        func() Object { return &GzipPacked{} },
-	RPCResultID:         func() Object { return &RPCResult{} },
-	VectorConstructorID: func() Object { return &VectorObject[Object]{} },
+	MsgContainerID:               func() Object { return &MsgContainer{} },
+	MsgCopyID:                    func() Object { return &MsgCopy{} },
+	GzipPackedID:                 func() Object { return &GzipPacked{} },
+	RPCResultID:                  func() Object { return &RPCResult{} },
+	VectorConstructorID:          func() Object { return &VectorObject[Object]{} },
+	LegacyLangpackGetLanguagesID: func() Object { return &LegacyLangpackGetLanguagesRequest{} },
+}
+
+// LegacyLangpackGetLanguagesRequest implements legacy Android langpack.getLanguages#800fd57d.
+type LegacyLangpackGetLanguagesRequest struct{}
+
+func (*LegacyLangpackGetLanguagesRequest) TypeID() uint32     { return LegacyLangpackGetLanguagesID }
+func (*LegacyLangpackGetLanguagesRequest) MethodName() string { return "langpack.getLanguages" }
+func (*LegacyLangpackGetLanguagesRequest) Encode(*Buffer) error {
+	return nil
+}
+func (*LegacyLangpackGetLanguagesRequest) Decode(*Buffer) error {
+	return nil
 }
 
 // ContainerMessage is a bare `message msg_id:long seqno:int bytes:int body:Object` item.

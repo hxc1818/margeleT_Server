@@ -209,8 +209,8 @@ func (r *Router) authSignIn(ctx context.Context, sc *session.SessionContext, req
 		return nil, &session.RPCError{Code: 500, Message: "INTERNAL_ERROR"}
 	}
 	if u == nil {
-		// Per MTProto spec, do not consume phone_code_hash yet so client can immediately call auth.signUp.
-		return nil, &session.RPCError{Code: 400, Message: "PHONE_NUMBER_UNOCCUPIED"}
+		// Per MTProto Layer 237 spec, return auth.authorizationSignUpRequired and keep phone_code_hash unconsumed for auth.signUp.
+		return &tl.AuthAuthorizationSignUpRequired{}, nil
 	}
 	_ = r.store.ConsumePhoneCode(ctx, in.PhoneCodeHash)
 
