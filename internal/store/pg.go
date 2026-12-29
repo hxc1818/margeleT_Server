@@ -501,6 +501,11 @@ func (s *Store) UpdateUsername(ctx context.Context, userID int64, username strin
 	return scanUser(row)
 }
 
+func (s *Store) SetUserPremium(ctx context.Context, userID int64, premium bool) error {
+	_, err := s.pool.Exec(ctx, `UPDATE users SET is_premium = $2 WHERE id = $1`, userID, premium)
+	return err
+}
+
 func (s *Store) UpdateUserStatus(ctx context.Context, userID int64, offline bool) error {
 	now := time.Now().UTC()
 	exp := now.Add(5 * time.Minute)

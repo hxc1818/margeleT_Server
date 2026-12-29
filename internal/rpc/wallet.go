@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -9,9 +10,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hxc1818/margeleT_Server/internal/store"
@@ -27,13 +30,13 @@ func (r *Router) registerWallet() {
 	r.register(&tl.WalletGetTransactionsByMsgHashRequest{}, r.walletGetTransactions)
 	r.register(&tl.WalletExportSecretPhraseRequest{}, r.walletExportSecretPhrase)
 	r.register(&tl.WalletFetchEncryptedSecretPhrasePartRequest{}, r.walletFetchEncryptedSecretPhrasePart)
-	r.register(&tl.WalletReplaceWalletRequest{}, r.walletGetState)
+	r.register(&tl.WalletReplaceWalletRequest{}, r.walletReplaceWallet)
 	r.register(&tl.WalletDisableBackupRequest{}, r.walletSetBackup(false))
 	r.register(&tl.WalletGetBackupHolderDcsRequest{}, r.walletGetBackupHolderDcs)
-	r.register(&tl.WalletEnableBackupRequest{}, r.walletSetBackup(true))
+	r.register(&tl.WalletEnableBackupRequest{}, r.walletEnableBackup)
 	r.register(&tl.WalletGetProofChallengeRequest{}, r.walletGetProofChallenge)
 	r.register(&tl.WalletSendTransferRequest{}, r.walletSendTransfer)
-	r.register(&tl.WalletGetGaslessInfoRequest{}, r.walletEmptyUpdates)
+	r.register(&tl.WalletGetGaslessInfoRequest{}, r.walletGetGaslessInfo)
 	r.register(&tl.WalletGetExistingWaltBalanceRequest{}, r.walletGetExistingBalance)
 	r.register(&tl.WalletGetNftsRequest{}, r.walletGetNfts)
 	r.register(&tl.WalletTonConnectCreateSessionRequest{}, r.walletTonConnectCreateSession)
@@ -63,6 +66,37 @@ func (r *Router) walletBoolOK(_ context.Context, sc *session.SessionContext, _ t
 	return tl.FromBool(true), nil
 }
 
+type walletExportEntry struct {
+	userID    int64
+	mnemonic  string
+	expiresAt time.Time
+}
+
+var (
+	walletExportMu sync.Mutex
+	walletExports  = make(map[string]walletExportEntry)
+)
+
+func walletBackupHolderDCKey(dc int32) ([ed25519.SeedSize]byte, ed25519.PublicKey) {
+	seed := sha256.Sum256([]byte(fmt.Sprintf("margelet-wallet-backup-holder-dc-%d", dc)))
+	priv := ed25519.NewKeyFromSeed(seed[:])
+	return seed, priv.Public().(ed25519.PublicKey)
+}
+
+func walletRowToStateTL(w *store.WalletRow) *tl.WalletState {
+	if w == nil {
+		return &tl.WalletState{}
+	}
+	return &tl.WalletState{
+		BackupEnabled:   w.BackupEnabled,
+		CanExportPhrase: w.BackupEnabled && strings.TrimSpace(w.Mnemonic) != "",
+		CanEnableBackup: !w.BackupEnabled,
+		Address:         w.Address,
+		PublicKey:       w.PublicKey,
+		Balance:         w.BalanceNano,
+	}
+}
+
 func (r *Router) walletEmptyUpdates(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
 	if _, err := requireAuth(sc); err != nil {
 		return nil, err
@@ -79,14 +113,7 @@ func (r *Router) walletGetState(ctx context.Context, sc *session.SessionContext,
 	if err != nil {
 		return nil, &session.RPCError{Code: 500, Message: "WALLET_ERROR"}
 	}
-	return &tl.WalletState{
-		BackupEnabled:   w.BackupEnabled,
-		CanExportPhrase: true,
-		CanEnableBackup: !w.BackupEnabled,
-		Address:         w.Address,
-		PublicKey:       w.PublicKey,
-		Balance:         w.BalanceNano,
-	}, nil
+	return walletRowToStateTL(w), nil
 }
 
 func (r *Router) walletGetUserAddresses(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -262,28 +289,82 @@ func (r *Router) walletGetTransactions(ctx context.Context, sc *session.SessionC
 	}, nil
 }
 
-func (r *Router) walletExportSecretPhrase(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) walletExportSecretPhrase(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
+	w, err := r.store.EnsureWallet(ctx, uid)
+	if err != nil {
+		return nil, &session.RPCError{Code: 500, Message: "WALLET_ERROR"}
+	}
+	if !w.BackupEnabled || strings.TrimSpace(w.Mnemonic) == "" {
+		return nil, &session.RPCError{Code: 400, Message: "BACKUP_NOT_ENABLED"}
+	}
+	token := randomHex(16)
+	now := time.Now()
+	walletExportMu.Lock()
+	for k, v := range walletExports {
+		if now.After(v.expiresAt) {
+			delete(walletExports, k)
+		}
+	}
+	walletExports[token] = walletExportEntry{
+		userID:    uid,
+		mnemonic:  w.Mnemonic,
+		expiresAt: now.Add(5 * time.Minute),
+	}
+	walletExportMu.Unlock()
+
+	dcID := int32(r.cfg.DCID)
+	if dcID <= 0 {
+		dcID = 1
+	}
 	return &tl.WalletSecretPhraseParts{
-		Token: randomHex(16),
-		Dcs:   []int32{int32(r.cfg.DCID)},
+		Token: token,
+		Dcs:   []int32{dcID},
 	}, nil
 }
 
-func (r *Router) walletFetchEncryptedSecretPhrasePart(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) walletFetchEncryptedSecretPhrasePart(_ context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.WalletEncryptedSecretPhrasePart{Data: []byte("margelet-seed-part")}, nil
+	in := req.(*tl.WalletFetchEncryptedSecretPhrasePartRequest)
+	if len(in.PublicKey) != ed25519.PublicKeySize {
+		return nil, &session.RPCError{Code: 400, Message: "PUBLIC_KEY_INVALID"}
+	}
+	walletExportMu.Lock()
+	entry, ok := walletExports[in.Token]
+	walletExportMu.Unlock()
+	if !ok || entry.userID != uid || time.Now().After(entry.expiresAt) {
+		return nil, &session.RPCError{Code: 400, Message: "TOKEN_INVALID"}
+	}
+	seed215, err := store.FormatWalletPhraseSeed215(entry.mnemonic)
+	if err != nil {
+		return nil, &session.RPCError{Code: 500, Message: "WALLET_ERROR"}
+	}
+	sealed, err := store.SealWalletPhrasePart(in.PublicKey, seed215)
+	if err != nil {
+		return nil, &session.RPCError{Code: 400, Message: "PUBLIC_KEY_INVALID"}
+	}
+	return &tl.WalletEncryptedSecretPhrasePart{Data: sealed}, nil
 }
 
 func (r *Router) walletGetBackupHolderDcs(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
 	if _, err := requireAuth(sc); err != nil {
 		return nil, err
 	}
-	return &tl.VectorObject[tl.WalletHolderDcClass]{}, nil
+	items := make([]tl.WalletHolderDcClass, 0, 3)
+	for dc := int32(1); dc <= 3; dc++ {
+		_, pub := walletBackupHolderDCKey(dc)
+		items = append(items, &tl.WalletHolderDc{
+			Dc:        dc,
+			PublicKey: []byte(pub),
+		})
+	}
+	return &tl.VectorObject[tl.WalletHolderDcClass]{Items: items}, nil
 }
 
 func (r *Router) walletGetProofChallenge(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
@@ -307,15 +388,122 @@ func (r *Router) walletSetBackup(enabled bool) HandlerFunc {
 		if err != nil {
 			return nil, &session.RPCError{Code: 500, Message: "WALLET_ERROR"}
 		}
-		return &tl.WalletState{
-			BackupEnabled:   w.BackupEnabled,
-			CanExportPhrase: true,
-			CanEnableBackup: !w.BackupEnabled,
-			Address:         w.Address,
-			PublicKey:       w.PublicKey,
-			Balance:         w.BalanceNano,
-		}, nil
+		return walletRowToStateTL(w), nil
 	}
+}
+
+func (r *Router) walletEnableBackup(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.WalletEnableBackupRequest)
+	curW, err := r.store.EnsureWallet(ctx, uid)
+	if err != nil {
+		return nil, &session.RPCError{Code: 500, Message: "WALLET_ERROR"}
+	}
+	mnemonic := curW.Mnemonic
+	if len(in.Parts) > 0 {
+		opened := make([][]byte, 0, len(in.Parts))
+		for i, part := range in.Parts {
+			dc := int32(i + 1)
+			seed, _ := walletBackupHolderDCKey(dc)
+			share, derr := store.OpenWalletPhrasePart(seed[:], part)
+			if derr != nil {
+				return nil, &session.RPCError{Code: 400, Message: "BACKUP_PARTS_INVALID"}
+			}
+			opened = append(opened, share)
+		}
+		combined, cerr := store.CombineWalletSeedXOR(opened)
+		if cerr != nil {
+			return nil, &session.RPCError{Code: 400, Message: "BACKUP_PARTS_INVALID"}
+		}
+		mnemonic = strings.Join(strings.Fields(strings.TrimSpace(string(combined))), " ")
+		if !store.ValidateMnemonic(mnemonic) {
+			return nil, &session.RPCError{Code: 400, Message: "BACKUP_PARTS_INVALID"}
+		}
+	}
+	var newPub []byte
+	if in.NewPublicKey != nil && len(*in.NewPublicKey) > 0 {
+		if len(*in.NewPublicKey) != ed25519.PublicKeySize {
+			return nil, &session.RPCError{Code: 400, Message: "PUBLIC_KEY_INVALID"}
+		}
+		newPub = *in.NewPublicKey
+	}
+	w, err := r.store.UpdateWalletBackup(ctx, uid, mnemonic, newPub, true)
+	if err != nil {
+		return nil, &session.RPCError{Code: 500, Message: "WALLET_ERROR"}
+	}
+	return walletRowToStateTL(w), nil
+}
+
+func (r *Router) walletReplaceWallet(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.WalletReplaceWalletRequest)
+	switch v := in.Wallet.(type) {
+	case *tl.InputWalletNew:
+		mnemonic, err := store.RandomRotationMnemonic12()
+		if err != nil {
+			return nil, &session.RPCError{Code: 500, Message: "WALLET_ERROR"}
+		}
+		_, pub, _, err := store.DeriveRotationHalfKey(mnemonic)
+		if err != nil {
+			return nil, &session.RPCError{Code: 500, Message: "WALLET_ERROR"}
+		}
+		addr, _, err := store.DeriveWalletRev00Address(pub)
+		if err != nil {
+			return nil, &session.RPCError{Code: 500, Message: "WALLET_ERROR"}
+		}
+		w, err := r.store.ReplaceWallet(ctx, uid, addr, []byte(pub), []byte(pub), mnemonic, true)
+		if err != nil {
+			return nil, &session.RPCError{Code: 500, Message: "WALLET_ERROR"}
+		}
+		return walletRowToStateTL(w), nil
+	case *tl.InputWalletImported:
+		if len(v.PublicKey) != ed25519.PublicKeySize {
+			return nil, &session.RPCError{Code: 400, Message: "PUBLIC_KEY_INVALID"}
+		}
+		anchor := v.PublicKey
+		if v.AnchorPublicKey != nil && len(*v.AnchorPublicKey) > 0 {
+			if len(*v.AnchorPublicKey) != ed25519.PublicKeySize {
+				return nil, &session.RPCError{Code: 400, Message: "PUBLIC_KEY_INVALID"}
+			}
+			anchor = *v.AnchorPublicKey
+		}
+		addr, _, err := store.DeriveWalletRev00Address(anchor)
+		if err != nil {
+			return nil, &session.RPCError{Code: 400, Message: "PUBLIC_KEY_INVALID"}
+		}
+		w, err := r.store.ReplaceWallet(ctx, uid, addr, v.PublicKey, anchor, "", false)
+		if err != nil {
+			return nil, &session.RPCError{Code: 500, Message: "WALLET_ERROR"}
+		}
+		return walletRowToStateTL(w), nil
+	default:
+		return nil, &session.RPCError{Code: 400, Message: "WALLET_REPLACEMENT_INVALID"}
+	}
+}
+
+func (r *Router) walletGetGaslessInfo(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	if _, err := requireAuth(sc); err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	return &tl.Updates{
+		Updates: []tl.UpdateClass{
+			&tl.UpdateWalletGaslessInfo{
+				Available:      false,
+				Left:           0,
+				ResetAt:        int32(now.Add(24 * time.Hour).Unix()),
+				MinAmount:      100000000,
+				RelayerAddress: store.FormatTONAddressBounceable("margelet-relayer"),
+			},
+		},
+		Date: int32(now.Unix()),
+	}, nil
 }
 
 func (r *Router) walletSendTransfer(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -335,19 +523,82 @@ func (r *Router) walletSendTransfer(ctx context.Context, sc *session.SessionCont
 	}
 
 	const defaultFee int64 = 5000000
+	var txRow *store.WalletTxRow
 	var txErr error
 	switch {
 	case targetID != 0:
-		_, txErr = r.store.TransferWalletFunds(ctx, uid, targetID, amount, defaultFee, "transfer", msgHash)
+		txRow, txErr = r.store.TransferWalletFunds(ctx, uid, targetID, amount, defaultFee, "transfer", msgHash)
 	case destUQ != "":
-		_, txErr = r.store.TransferWalletByAddress(ctx, uid, destUQ, amount, defaultFee, "transfer", msgHash)
+		txRow, txErr = r.store.TransferWalletByAddress(ctx, uid, destUQ, amount, defaultFee, "transfer", msgHash)
 	default:
 		return nil, &session.RPCError{Code: 400, Message: "PEER_ID_INVALID"}
 	}
 	if txErr != nil {
 		return nil, walletErrToRPC(txErr)
 	}
-	return &tl.Updates{Date: int32(time.Now().Unix())}, nil
+
+	nowSec := int32(time.Now().Unix())
+	updatedW, _ := r.store.EnsureWallet(ctx, uid)
+	var updates []tl.UpdateClass
+	var users []tl.UserClass
+
+	if txRow != nil {
+		var peer tl.WalletTransactionPeerClass
+		if txRow.ToUserID != 0 {
+			peer = &tl.WalletTransactionPeerUser{UserId: txRow.ToUserID, Address: txRow.ToAddress}
+		} else {
+			peer = &tl.WalletTransactionPeerAddress{Address: txRow.ToAddress}
+		}
+		var commentPtr *string
+		if txRow.Comment != "" {
+			commentPtr = tl.Ptr(txRow.Comment)
+		}
+		wtl := &tl.WalletTransaction{
+			Incoming: false,
+			Id:       txRow.ID,
+			Amount:   abs64(txRow.AmountNano),
+			Fee:      txRow.FeeNano,
+			Date:     int32(txRow.Date.Unix()),
+			Peer:     peer,
+			Comment:  commentPtr,
+			TxHash:   tl.Ptr(txRow.MsgHash),
+		}
+		updates = append(updates, &tl.UpdateSentWalletTransaction{
+			Gasless:     false,
+			MsgHash:     txRow.MsgHash,
+			Transaction: wtl,
+		})
+	}
+	if updatedW != nil {
+		updates = append(updates, &tl.UpdateWalletState{
+			State: walletRowToStateTL(updatedW),
+		})
+	}
+
+	effTargetID := targetID
+	if effTargetID == 0 && txRow != nil {
+		effTargetID = txRow.ToUserID
+	}
+	if effTargetID != 0 && effTargetID != uid && txRow != nil {
+		act := &tl.MessageActionGramTransfer{
+			Amount:        abs64(txRow.AmountNano),
+			PeerAddress:   txRow.ToAddress,
+			TransactionId: txRow.ID,
+		}
+		svcUpds, svcUsers := r.deliverServiceAction(ctx, sc, uid, effTargetID, in.RandomId, act)
+		updates = append(updates, svcUpds...)
+		users = append(users, svcUsers...)
+		if r.bus != nil {
+			if targetW, terr := r.store.EnsureWallet(ctx, effTargetID); terr == nil && targetW != nil {
+				r.bus.PublishToUser(effTargetID, 0, &tl.Updates{
+					Updates: []tl.UpdateClass{&tl.UpdateWalletState{State: walletRowToStateTL(targetW)}},
+					Date:    nowSec,
+				})
+			}
+		}
+	}
+
+	return &tl.Updates{Updates: updates, Users: users, Date: nowSec}, nil
 }
 
 func (r *Router) walletGetExistingBalance(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
@@ -683,9 +934,9 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 				"address":             rw.Address,
 				"balance":             strconv.FormatInt(rw.BalanceNano, 10),
 				"status":              st,
-				"wallet_type":         "wallet v4 r2",
+				"wallet_type":         "wallet",
 				"seqno":               rw.Seqno,
-				"wallet_id":           698983191,
+				"wallet_id":           int64(store.WalletSubwalletIDDefault),
 				"last_transaction_lt": strconv.FormatInt(now, 10),
 			})
 		}
@@ -715,12 +966,194 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 				"wallet":              primaryW != nil && primaryW.UserID != 0,
 				"balance":             balStr,
 				"account_state":       status,
-				"wallet_type":         "wallet v4 r2",
+				"wallet_type":         "wallet",
 				"seqno":               seqno,
-				"wallet_id":           698983191,
+				"wallet_id":           int64(store.WalletSubwalletIDDefault),
 				"last_transaction_id": map[string]any{"lt": strconv.FormatInt(now, 10), "hash": "0000000000000000000000000000000000000000000000000000000000000000"},
 			},
 		}
+	case strings.Contains(ep, "getaddressinformation"):
+		v2State := "uninitialized"
+		if status == "active" {
+			v2State = "active"
+		}
+		resp = map[string]any{
+			"ok": true,
+			"result": map[string]any{
+				"@type":       "raw.fullAccountState",
+				"balance":     balStr,
+				"state":       v2State,
+				"code":        "",
+				"data":        "",
+				"sync_utime":  now,
+				"last_transaction_id": map[string]any{
+					"@type": "internal.transactionId",
+					"lt":    strconv.FormatInt(now, 10),
+					"hash":  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+				},
+			},
+		}
+	case strings.Contains(ep, "emulatetrace"):
+		txHash := randomHex(32)
+		if bocStr, ok := payloadMap["boc"].(string); ok && strings.TrimSpace(bocStr) != "" {
+			if b, berr := base64.StdEncoding.DecodeString(strings.TrimSpace(bocStr)); berr == nil && len(b) > 0 {
+				sum := sha256.Sum256(b)
+				txHash = base64.StdEncoding.EncodeToString(sum[:])
+			}
+		}
+		rawAcct, _, ok := store.NormalizeTONAddress(addr)
+		if !ok || rawAcct == "" {
+			rawAcct = "0:" + strings.Repeat("0", 64)
+		}
+		resp = map[string]any{
+			"mc_block_seqno": 42000000,
+			"trace": map[string]any{
+				"tx_hash":  txHash,
+				"in_msg":   nil,
+				"children": []any{},
+			},
+			"transactions": map[string]any{
+				txHash: map[string]any{
+					"account":    rawAcct,
+					"total_fees": "5000000",
+					"description": map[string]any{
+						"type":    "ord",
+						"aborted": false,
+						"compute_ph": map[string]any{
+							"type":      "vm",
+							"success":   true,
+							"exit_code": 0,
+						},
+						"action": map[string]any{
+							"success":     true,
+							"valid":       true,
+							"result_code": 0,
+						},
+					},
+				},
+			},
+			"actions":       []any{},
+			"is_incomplete": false,
+		}
+	case strings.Contains(ep, "jsonrpc"):
+		method, _ := payloadMap["method"].(string)
+		params, _ := payloadMap["params"].(map[string]any)
+		rpcID, hasID := payloadMap["id"]
+		if !hasID {
+			rpcID = 1
+		}
+		targetW := primaryW
+		if params != nil {
+			if pAddr, ok := params["address"].(string); ok && strings.TrimSpace(pAddr) != "" {
+				if tw, terr := r.store.GetWalletByAddress(ctx, pAddr); terr == nil && tw != nil {
+					targetW = tw
+				}
+			}
+		}
+		tBalStr := balStr
+		tSeqno := seqno
+		var tPub []byte
+		tState := "uninitialized"
+		if targetW != nil {
+			tBalStr = strconv.FormatInt(targetW.BalanceNano, 10)
+			tSeqno = targetW.Seqno
+			tPub = targetW.PublicKey
+			if targetW.UserID != 0 {
+				tState = "active"
+			}
+		}
+		switch strings.ToLower(strings.TrimSpace(method)) {
+		case "rungetmethod":
+			fnName, _ := params["method"].(string)
+			valHex := fmt.Sprintf("0x%x", tSeqno)
+			if strings.EqualFold(strings.TrimSpace(fnName), "get_public_key") {
+				if len(tPub) > 0 {
+					valHex = "0x" + new(big.Int).SetBytes(tPub).Text(16)
+				} else {
+					valHex = "0x0"
+				}
+			}
+			resp = map[string]any{
+				"ok":      true,
+				"id":      rpcID,
+				"jsonrpc": "2.0",
+				"result": map[string]any{
+					"@type":     "smc.runResult",
+					"gas_used":  1000,
+					"exit_code": 0,
+					"stack":     []any{[]any{"num", valHex}},
+				},
+			}
+		case "sendboc", "sendbocreturnhash":
+			bocStr := ""
+			if params != nil {
+				bocStr, _ = params["boc"].(string)
+			}
+			if bocStr == "" {
+				bocStr, _ = payloadMap["boc"].(string)
+			}
+			_, hashB64, serr := r.execToncenterSendBOC(ctx, uid, bocStr)
+			if serr != nil {
+				return nil, serr
+			}
+			resp = map[string]any{
+				"ok":      true,
+				"id":      rpcID,
+				"jsonrpc": "2.0",
+				"result": map[string]any{
+					"@type": "ok",
+					"hash":  hashB64,
+				},
+			}
+		case "estimatefee":
+			resp = map[string]any{
+				"ok":      true,
+				"id":      rpcID,
+				"jsonrpc": "2.0",
+				"result": map[string]any{
+					"@type": "query.fees",
+					"source_fees": map[string]any{
+						"@type":       "fees",
+						"in_fwd_fee":  1000000,
+						"storage_fee": 500000,
+						"gas_fee":     2500000,
+						"fwd_fee":     1000000,
+					},
+					"destination_fees": []any{},
+				},
+			}
+		case "getaddressinformation":
+			resp = map[string]any{
+				"ok":      true,
+				"id":      rpcID,
+				"jsonrpc": "2.0",
+				"result": map[string]any{
+					"@type":       "raw.fullAccountState",
+					"balance":     tBalStr,
+					"state":       tState,
+					"code":        "",
+					"data":        "",
+					"sync_utime":  now,
+					"last_transaction_id": map[string]any{
+						"@type": "internal.transactionId",
+						"lt":    strconv.FormatInt(now, 10),
+						"hash":  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+					},
+				},
+			}
+		default:
+			resp = map[string]any{
+				"ok":      true,
+				"id":      rpcID,
+				"jsonrpc": "2.0",
+				"result": map[string]any{
+					"balance": tBalStr,
+					"state":   tState,
+				},
+			}
+		}
+	case strings.Contains(ep, "pendingtransactions"):
+		resp = map[string]any{"transactions": []any{}, "address_book": map[string]any{}}
 	case strings.Contains(ep, "transactions"):
 		var rows []store.WalletTxRow
 		if h := strings.TrimSpace(q.Get("hash")); h != "" {
@@ -833,27 +1266,10 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 			"sync_utime": now,
 		}
 	case strings.Contains(ep, "message") || strings.Contains(ep, "sendboc"):
-		var bocBytes []byte
-		if bocStr, ok := payloadMap["boc"].(string); ok && strings.TrimSpace(bocStr) != "" {
-			if b, berr := base64.StdEncoding.DecodeString(strings.TrimSpace(bocStr)); berr == nil {
-				bocBytes = b
-			}
-		}
-		var hashHex string
-		var hashB64 string
-		if len(bocBytes) > 0 {
-			sum := sha256.Sum256(bocBytes)
-			hashHex = hex.EncodeToString(sum[:])
-			hashB64 = base64.StdEncoding.EncodeToString(sum[:])
-			if destUQ, amt, mh, ok := store.ParseTONTransferBOC(bocBytes); ok && destUQ != "" && amt > 0 {
-				if _, txErr := r.store.TransferWalletByAddress(ctx, uid, destUQ, amt, 5000000, "toncenter", mh); txErr != nil {
-					return nil, walletErrToRPC(txErr)
-				}
-			}
-		} else {
-			hashHex = randomHex(32)
-			rawH, _ := hex.DecodeString(hashHex)
-			hashB64 = base64.StdEncoding.EncodeToString(rawH)
+		bocStr, _ := payloadMap["boc"].(string)
+		hashHex, hashB64, serr := r.execToncenterSendBOC(ctx, uid, bocStr)
+		if serr != nil {
+			return nil, serr
 		}
 		resp = map[string]any{
 			"message_hash":      hashB64,
@@ -869,6 +1285,30 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 	}
 	b, _ := json.Marshal(resp)
 	return &tl.ToncenterApiResponse{Response: &tl.DataJSON{Data: string(b)}}, nil
+}
+
+func (r *Router) execToncenterSendBOC(ctx context.Context, uid int64, bocStr string) (hashHex string, hashB64 string, err error) {
+	var bocBytes []byte
+	if strings.TrimSpace(bocStr) != "" {
+		if b, berr := base64.StdEncoding.DecodeString(strings.TrimSpace(bocStr)); berr == nil {
+			bocBytes = b
+		}
+	}
+	if len(bocBytes) > 0 {
+		sum := sha256.Sum256(bocBytes)
+		hashHex = hex.EncodeToString(sum[:])
+		hashB64 = base64.StdEncoding.EncodeToString(sum[:])
+		if destUQ, amt, mh, ok := store.ParseTONTransferBOC(bocBytes); ok && destUQ != "" && amt > 0 {
+			if _, txErr := r.store.TransferWalletByAddress(ctx, uid, destUQ, amt, 5000000, "toncenter", mh); txErr != nil {
+				return "", "", walletErrToRPC(txErr)
+			}
+		}
+	} else {
+		hashHex = randomHex(32)
+		rawH, _ := hex.DecodeString(hashHex)
+		hashB64 = base64.StdEncoding.EncodeToString(rawH)
+	}
+	return hashHex, hashB64, nil
 }
 
 func (r *Router) toncenterGetStreamingUrl(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {

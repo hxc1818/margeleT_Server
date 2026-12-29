@@ -2,6 +2,8 @@ package rpc
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -158,19 +160,92 @@ func (r *Router) starGiftStickerDoc(docID, giftID int64, now int32) *tl.Document
 	if docID == 0 {
 		docID = giftID + 9000000
 	}
+	sz := int64(len(starGiftStickerBytes(docID)))
+	if sz <= 0 {
+		sz = 512
+	}
 	return &tl.Document{
 		Id:            docID,
 		AccessHash:    docID ^ 0x5a5a5a5a,
 		FileReference: []byte{1},
 		Date:          now,
 		MimeType:      "image/webp",
-		Size:          1,
+		Size:          sz,
 		DcId:          r.cfg.DCID,
 		Attributes: []tl.DocumentAttributeClass{
-			&tl.DocumentAttributeImageSize{W: 512, H: 512},
+			&tl.DocumentAttributeImageSize{W: 64, H: 64},
 			&tl.DocumentAttributeSticker{Alt: "🎁", Stickerset: &tl.InputStickerSetEmpty{}},
 		},
 	}
+}
+
+// deliverServiceAction persists a MessageService entry for sender & recipient and pushes UpdateNewMessage.
+func (r *Router) deliverServiceAction(ctx context.Context, sc *session.SessionContext, senderID, targetID, randomID int64, action tl.MessageActionClass) ([]tl.UpdateClass, []tl.UserClass) {
+	if r.store == nil || action == nil || senderID == 0 {
+		return nil, nil
+	}
+	if targetID == 0 {
+		targetID = senderID
+	}
+	rawAction, err := tl.Marshal(action)
+	if err != nil {
+		return nil, nil
+	}
+	mediaJSON, _ := json.Marshal(map[string]string{
+		"action_tl": base64.StdEncoding.EncodeToString(rawAction),
+	})
+	buildUpd := func(ownerID int64, msg store.MessageRow, pts int32) ([]byte, error) {
+		return tl.Marshal(&tl.UpdateNewMessage{
+			Message:  r.messageRowToTL(msg),
+			Pts:      pts,
+			PtsCount: 1,
+		})
+	}
+	senderRes, recRes, err := r.store.SendDirectMessage(ctx, senderID, targetID, randomID, "", "service", mediaJSON, nil, 0, buildUpd)
+	if err != nil {
+		return nil, nil
+	}
+	now := int32(time.Now().Unix())
+	senderRow, _ := r.store.GetUserByID(ctx, senderID)
+	targetRow, _ := r.store.GetUserByID(ctx, targetID)
+	senderMsg := r.messageRowToTL(senderRes.Msg)
+	senderUpds := []tl.UpdateClass{
+		&tl.UpdateNewMessage{Message: senderMsg, Pts: senderRes.PTS, PtsCount: 1},
+	}
+	var excl int64
+	if sc != nil {
+		excl = sc.AuthKeyID
+	}
+	var users []tl.UserClass
+	if senderRow != nil {
+		users = append(users, r.userToTL(ctx, senderRow, senderID))
+	}
+	if targetRow != nil && targetID != senderID {
+		users = append(users, r.userToTL(ctx, targetRow, senderID))
+	}
+	if r.bus != nil {
+		r.bus.PublishToUser(senderID, excl, &tl.Updates{
+			Updates: senderUpds,
+			Users:   users,
+			Date:    now,
+		})
+		if recRes != nil {
+			recMsg := r.messageRowToTL(recRes.Msg)
+			var recUsers []tl.UserClass
+			if senderRow != nil {
+				recUsers = append(recUsers, r.userToTL(ctx, senderRow, targetID))
+			}
+			if targetRow != nil {
+				recUsers = append(recUsers, r.userToTL(ctx, targetRow, targetID))
+			}
+			r.bus.PublishToUser(targetID, 0, &tl.Updates{
+				Updates: []tl.UpdateClass{&tl.UpdateNewMessage{Message: recMsg, Pts: recRes.PTS, PtsCount: 1}},
+				Users:   recUsers,
+				Date:    now,
+			})
+		}
+	}
+	return senderUpds, users
 }
 
 func starGiftErrToRPC(err error) error {
@@ -210,43 +285,71 @@ func premiumStarsForMonths(months int32) int64 {
 	}
 }
 
-func (r *Router) resolveInvoiceDetails(ctx context.Context, invoice tl.InputInvoiceClass) (label string, amount int64, isGiftForm bool, err error) {
+func (r *Router) resolveInvoiceDetails(ctx context.Context, invoice tl.InputInvoiceClass) (label string, amount int64, currency string, formKind string, err error) {
 	switch inv := invoice.(type) {
 	case *tl.InputInvoiceStarGift:
 		g, gerr := r.store.GetStarGiftByID(ctx, inv.GiftId)
 		if gerr != nil {
-			return "", 0, true, gerr
+			return "", 0, "XTR", "gift", gerr
 		}
 		total := g.Stars
 		if inv.IncludeUpgrade {
 			total += starGiftUpgradeCost
 		}
-		return g.Title, total, true, nil
+		return g.Title, total, "XTR", "gift", nil
 	case *tl.InputInvoiceStarGiftUpgrade:
-		return "Upgrade Star Gift", starGiftUpgradeCost, true, nil
+		return "Upgrade Star Gift", starGiftUpgradeCost, "XTR", "gift", nil
 	case *tl.InputInvoiceStarGiftResale:
 		ug, gerr := r.store.GetUniqueStarGiftBySlug(ctx, inv.Slug)
 		if gerr != nil {
-			return "", 0, true, gerr
+			return "", 0, "XTR", "gift", gerr
 		}
 		if !ug.Listed || ug.ResellStars <= 0 {
-			return "", 0, true, store.ErrGiftNotFound
+			return "", 0, "XTR", "gift", store.ErrGiftNotFound
 		}
-		return ug.GiftTitle, ug.ResellStars, true, nil
+		return ug.GiftTitle, ug.ResellStars, "XTR", "gift", nil
 	case *tl.InputInvoicePremiumGiftStars:
-		return fmt.Sprintf("Telegram Premium (%d mo)", inv.Months), premiumStarsForMonths(inv.Months), false, nil
+		return fmt.Sprintf("Telegram Premium (%d mo)", inv.Months), premiumStarsForMonths(inv.Months), "XTR", "stars", nil
+	case *tl.InputInvoicePremiumGiftCode:
+		months := int32(3)
+		cur := "USD"
+		amt := int64(1199)
+		if opt, ok := inv.Option.(*tl.PremiumGiftCodeOption); ok && opt != nil {
+			if opt.Months > 0 {
+				months = opt.Months
+			}
+			if opt.Currency != "" {
+				cur = opt.Currency
+			}
+			if opt.Amount > 0 {
+				amt = opt.Amount
+			}
+		} else if p, ok := inv.Purpose.(*tl.InputStorePaymentPremiumGiftCode); ok && p != nil {
+			if p.Currency != "" {
+				cur = p.Currency
+			}
+			if p.Amount > 0 {
+				amt = p.Amount
+			}
+		}
+		kind := "card"
+		if strings.EqualFold(cur, "XTR") {
+			cur = "XTR"
+			kind = "stars"
+		}
+		return fmt.Sprintf("Telegram Premium (%d mo)", months), amt, cur, kind, nil
 	case *tl.InputInvoiceStars:
 		switch p := inv.Purpose.(type) {
 		case *tl.InputStorePaymentStarsTopup:
-			return "Stars Topup", p.Stars, false, nil
+			return "Stars Topup", p.Stars, "XTR", "stars", nil
 		case *tl.InputStorePaymentStarsGift:
-			return "Stars Gift", p.Stars, false, nil
+			return "Stars Gift", p.Stars, "XTR", "stars", nil
 		case *tl.InputStorePaymentGiftPremium:
-			return "Premium Gift", p.Amount, false, nil
+			return "Premium Gift", p.Amount, "XTR", "stars", nil
 		}
-		return "Stars Payment", 50, false, nil
+		return "Stars Payment", 50, "XTR", "stars", nil
 	default:
-		return "Stars Payment", 50, false, nil
+		return "Stars Payment", 50, "XTR", "stars", nil
 	}
 }
 
@@ -260,25 +363,55 @@ func (r *Router) paymentsGetPaymentForm(ctx context.Context, sc *session.Session
 	if in != nil {
 		inv = in.Invoice
 	}
-	label, amount, isGiftForm, ierr := r.resolveInvoiceDetails(ctx, inv)
+	label, amount, currency, formKind, ierr := r.resolveInvoiceDetails(ctx, inv)
 	if ierr != nil {
 		return nil, starGiftErrToRPC(ierr)
 	}
 	formID := mediaRandomSeq.Add(1)
-	tlInv := defaultInvoiceXTR(label, amount)
-	if isGiftForm {
+	if formKind == "gift" {
 		return &tl.PaymentsPaymentFormStarGift{
 			FormId:  formID,
-			Invoice: tlInv,
+			Invoice: defaultInvoiceXTR(label, amount),
 		}, nil
 	}
 	u, _ := r.store.GetUserByID(ctx, uid)
+	if formKind == "card" {
+		providerUser, _ := r.store.GetUserByID(ctx, 777000)
+		if providerUser == nil {
+			providerUser = u
+		}
+		providerID := uid
+		if providerUser != nil {
+			providerID = providerUser.ID
+		}
+		var users []tl.UserClass
+		if providerUser != nil {
+			users = append(users, r.userToTL(ctx, providerUser, uid))
+		}
+		if u != nil && (providerUser == nil || u.ID != providerUser.ID) {
+			users = append(users, r.userToTL(ctx, u, uid))
+		}
+		return &tl.PaymentsPaymentForm{
+			FormId:      formID,
+			BotId:       providerID,
+			Title:       label,
+			Description: "Self-hosted test card checkout",
+			Invoice: &tl.Invoice{
+				Test:     true,
+				Currency: currency,
+				Prices:   []tl.LabeledPriceClass{&tl.LabeledPrice{Label: label, Amount: amount}},
+			},
+			ProviderId: providerID,
+			Url:        r.httpBaseURL() + "/pay",
+			Users:      users,
+		}, nil
+	}
 	return &tl.PaymentsPaymentFormStars{
 		FormId:      formID,
 		BotId:       uid,
 		Title:       label,
 		Description: "Self-hosted Stars ledger payment",
-		Invoice:     tlInv,
+		Invoice:     defaultInvoiceXTR(label, amount),
 		Users:       []tl.UserClass{r.userToTL(ctx, u, uid)},
 	}, nil
 }
@@ -330,8 +463,14 @@ func (r *Router) paymentsValidateRequestedInfo(_ context.Context, sc *session.Se
 	return &tl.PaymentsValidatedRequestedInfo{}, nil
 }
 
+func (r *Router) starsBalanceUpdate(ctx context.Context, uid int64) tl.UpdateClass {
+	bal, nanos, _ := r.store.EnsureStarsAccount(ctx, uid)
+	return &tl.UpdateStarsBalance{Balance: &tl.StarsAmount{Amount: bal, Nanos: nanos}}
+}
+
 func (r *Router) processPaymentInvoice(ctx context.Context, sc *session.SessionContext, uid int64, invoice tl.InputInvoiceClass) (*tl.Updates, error) {
 	now := int32(time.Now().Unix())
+	randID := time.Now().UnixNano()
 	switch inv := invoice.(type) {
 	case *tl.InputInvoiceStarGift:
 		_, toUID, err := resolveInputPeer(sc, inv.Peer)
@@ -351,8 +490,33 @@ func (r *Router) processPaymentInvoice(ctx context.Context, sc *session.SessionC
 				// Best effort prepaid upgrade if requested
 			}
 		}
+		giftTL := &tl.StarGift{
+			Id:           ug.GiftID,
+			Sticker:      r.starGiftStickerDoc(ug.StickerDocID, ug.GiftID, now),
+			Stars:        ug.GiftStars,
+			ConvertStars: ug.GiftStars / 2,
+			UpgradeStars: tl.Ptr(starGiftUpgradeCost),
+			Title:        tl.Ptr(ug.GiftTitle),
+		}
+		act := &tl.MessageActionStarGift{
+			NameHidden:   inv.HideName,
+			CanUpgrade:   true,
+			Gift:         giftTL,
+			Message:      inv.Message,
+			ConvertStars: tl.Ptr(ug.GiftStars / 2),
+			UpgradeStars: tl.Ptr(starGiftUpgradeCost),
+			FromId:       &tl.PeerUser{UserId: uid},
+			SavedId:      tl.Ptr(ug.ID),
+			GiftNum:      tl.Ptr(ug.Num),
+		}
+		svcUpds, users := r.deliverServiceAction(ctx, sc, uid, toUID, randID, act)
+		upds := make([]tl.UpdateClass, 0, 2+len(svcUpds))
+		upds = append(upds, &tl.UpdateMessageID{Id: int32(ug.ID)})
+		upds = append(upds, svcUpds...)
+		upds = append(upds, r.starsBalanceUpdate(ctx, uid))
 		return &tl.Updates{
-			Updates: []tl.UpdateClass{&tl.UpdateMessageID{Id: int32(ug.ID)}},
+			Updates: upds,
+			Users:   users,
 			Date:    now,
 		}, nil
 
@@ -364,7 +528,10 @@ func (r *Router) processPaymentInvoice(ctx context.Context, sc *session.SessionC
 		if _, err := r.store.UpgradeUserStarGift(ctx, uid, gid, starGiftUpgradeCost); err != nil {
 			return nil, starGiftErrToRPC(err)
 		}
-		return &tl.Updates{Date: now}, nil
+		return &tl.Updates{
+			Updates: []tl.UpdateClass{r.starsBalanceUpdate(ctx, uid)},
+			Date:    now,
+		}, nil
 
 	case *tl.InputInvoiceStarGiftResale:
 		_, toUID, err := resolveInputPeer(sc, inv.ToId)
@@ -376,8 +543,11 @@ func (r *Router) processPaymentInvoice(ctx context.Context, sc *session.SessionC
 			return nil, starGiftErrToRPC(rerr)
 		}
 		return &tl.Updates{
-			Updates: []tl.UpdateClass{&tl.UpdateMessageID{Id: int32(ug.ID)}},
-			Date:    now,
+			Updates: []tl.UpdateClass{
+				&tl.UpdateMessageID{Id: int32(ug.ID)},
+				r.starsBalanceUpdate(ctx, uid),
+			},
+			Date: now,
 		}, nil
 
 	case *tl.InputInvoicePremiumGiftStars:
@@ -389,8 +559,76 @@ func (r *Router) processPaymentInvoice(ctx context.Context, sc *session.SessionC
 		if _, _, err := r.store.AddStarsTransaction(ctx, uid, store.PeerTypeUser, targetID, -cost, fmt.Sprintf("Premium Gift (%d mo)", inv.Months), "Telegram Premium Gift"); err != nil {
 			return nil, starGiftErrToRPC(err)
 		}
+		_ = r.store.SetUserPremium(ctx, targetID, true)
 		_, _ = r.store.CreatePremiumGiftCode(ctx, uid, targetID, inv.Months)
-		return &tl.Updates{Date: now}, nil
+		act := &tl.MessageActionGiftPremium{
+			Currency: "XTR",
+			Amount:   cost,
+			Days:     inv.Months * 30,
+			Message:  inv.Message,
+		}
+		svcUpds, users := r.deliverServiceAction(ctx, sc, uid, targetID, randID, act)
+		upds := append(svcUpds, r.starsBalanceUpdate(ctx, uid))
+		return &tl.Updates{Updates: upds, Users: users, Date: now}, nil
+
+	case *tl.InputInvoicePremiumGiftCode:
+		months := int32(3)
+		cur := "USD"
+		amt := int64(1199)
+		if opt, ok := inv.Option.(*tl.PremiumGiftCodeOption); ok && opt != nil {
+			if opt.Months > 0 {
+				months = opt.Months
+			}
+			if opt.Currency != "" {
+				cur = opt.Currency
+			}
+			if opt.Amount > 0 {
+				amt = opt.Amount
+			}
+		}
+		var targetIDs []int64
+		var msg tl.TextWithEntitiesClass
+		if p, ok := inv.Purpose.(*tl.InputStorePaymentPremiumGiftCode); ok && p != nil {
+			if p.Currency != "" {
+				cur = p.Currency
+			}
+			if p.Amount > 0 {
+				amt = p.Amount
+			}
+			msg = p.Message
+			for _, iu := range p.Users {
+				if tid, _ := resolveInputUserID(sc, iu); tid != 0 {
+					targetIDs = append(targetIDs, tid)
+				}
+			}
+		}
+		if len(targetIDs) == 0 {
+			targetIDs = []int64{uid}
+		}
+		if strings.EqualFold(cur, "XTR") {
+			if _, _, err := r.store.AddStarsTransaction(ctx, uid, store.PeerTypeUser, targetIDs[0], -amt, fmt.Sprintf("Premium Gift (%d mo)", months), "Telegram Premium Gift"); err != nil {
+				return nil, starGiftErrToRPC(err)
+			}
+		}
+		var allUpds []tl.UpdateClass
+		var allUsers []tl.UserClass
+		for i, tid := range targetIDs {
+			_ = r.store.SetUserPremium(ctx, tid, true)
+			_, _ = r.store.CreatePremiumGiftCode(ctx, uid, tid, months)
+			act := &tl.MessageActionGiftPremium{
+				Currency: cur,
+				Amount:   amt,
+				Days:     months * 30,
+				Message:  msg,
+			}
+			u1, us1 := r.deliverServiceAction(ctx, sc, uid, tid, randID+int64(i), act)
+			allUpds = append(allUpds, u1...)
+			allUsers = append(allUsers, us1...)
+		}
+		if strings.EqualFold(cur, "XTR") {
+			allUpds = append(allUpds, r.starsBalanceUpdate(ctx, uid))
+		}
+		return &tl.Updates{Updates: allUpds, Users: allUsers, Date: now}, nil
 
 	case *tl.InputInvoiceStars:
 		switch p := inv.Purpose.(type) {
@@ -401,7 +639,7 @@ func (r *Router) processPaymentInvoice(ctx context.Context, sc *session.SessionC
 			if _, _, err := r.store.AddStarsTransaction(ctx, uid, store.PeerTypeUser, uid, p.Stars, "Stars Topup", "Topup"); err != nil {
 				return nil, starGiftErrToRPC(err)
 			}
-			return &tl.Updates{Date: now}, nil
+			return &tl.Updates{Updates: []tl.UpdateClass{r.starsBalanceUpdate(ctx, uid)}, Date: now}, nil
 		case *tl.InputStorePaymentStarsGift:
 			targetID, _ := resolveInputUserID(sc, p.UserId)
 			if targetID == 0 {
@@ -416,14 +654,14 @@ func (r *Router) processPaymentInvoice(ctx context.Context, sc *session.SessionC
 			if targetID != uid {
 				_, _, _ = r.store.AddStarsTransaction(ctx, targetID, store.PeerTypeUser, uid, p.Stars, "Received Stars Gift", "Stars Gift")
 			}
-			return &tl.Updates{Date: now}, nil
+			return &tl.Updates{Updates: []tl.UpdateClass{r.starsBalanceUpdate(ctx, uid)}, Date: now}, nil
 		}
 	}
 
 	if _, _, err := r.store.AddStarsTransaction(ctx, uid, store.PeerTypeUser, uid, -50, "Stars Payment", "Paid via local Stars ledger"); err != nil {
 		return nil, starGiftErrToRPC(err)
 	}
-	return &tl.Updates{Date: now}, nil
+	return &tl.Updates{Updates: []tl.UpdateClass{r.starsBalanceUpdate(ctx, uid)}, Date: now}, nil
 }
 
 func (r *Router) paymentsSendPaymentForm(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -731,11 +969,13 @@ func (r *Router) paymentsGetStarsGiveawayOptions(_ context.Context, sc *session.
 	return &tl.VectorObject[tl.StarsGiveawayOptionClass]{}, nil
 }
 
+const starGiftsCatalogHash int32 = 2
+
 func (r *Router) paymentsGetStarGifts(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
 	if _, err := requireAuth(sc); err != nil {
 		return nil, err
 	}
-	if in, ok := req.(*tl.PaymentsGetStarGiftsRequest); ok && in.Hash == 1 {
+	if in, ok := req.(*tl.PaymentsGetStarGiftsRequest); ok && in.Hash == starGiftsCatalogHash {
 		return &tl.PaymentsStarGiftsNotModified{}, nil
 	}
 	rows, _ := r.store.ListStarGifts(ctx)
@@ -746,10 +986,6 @@ func (r *Router) paymentsGetStarGifts(ctx context.Context, sc *session.SessionCo
 		if g.Limited {
 			rem = tl.Ptr(g.Remains)
 			tot = tl.Ptr(g.Total)
-		}
-		docID := g.StickerDocID
-		if docID == 0 {
-			docID = g.ID + 9000000
 		}
 		gifts = append(gifts, &tl.StarGift{
 			Limited:             g.Limited,
@@ -763,7 +999,7 @@ func (r *Router) paymentsGetStarGifts(ctx context.Context, sc *session.SessionCo
 			Title:               tl.Ptr(g.Title),
 		})
 	}
-	return &tl.PaymentsStarGifts{Hash: 1, Gifts: gifts}, nil
+	return &tl.PaymentsStarGifts{Hash: starGiftsCatalogHash, Gifts: gifts}, nil
 }
 
 func (r *Router) starGiftUniqueToTL(g store.UserStarGiftRow) *tl.StarGiftUnique {
@@ -776,6 +1012,28 @@ func (r *Router) starGiftUniqueToTL(g store.UserStarGiftRow) *tl.StarGiftUnique 
 	if num <= 0 {
 		num = 1
 	}
+	doc := r.starGiftStickerDoc(g.StickerDocID, g.GiftID, int32(time.Now().Unix()))
+	attrs := []tl.StarGiftAttributeClass{
+		&tl.StarGiftAttributeModel{
+			Name:     "Classic",
+			Document: doc,
+			Rarity:   &tl.StarGiftAttributeRarity{Permille: 500},
+		},
+		&tl.StarGiftAttributePattern{
+			Name:     "Sparkle",
+			Document: doc,
+			Rarity:   &tl.StarGiftAttributeRarity{Permille: 500},
+		},
+		&tl.StarGiftAttributeBackdrop{
+			Name:         "Sapphire",
+			BackdropId:   1,
+			CenterColor:  0x3b82f6,
+			EdgeColor:    0x1d4ed8,
+			PatternColor: 0x93c5fd,
+			TextColor:    0xffffff,
+			Rarity:       &tl.StarGiftAttributeRarity{Permille: 500},
+		},
+	}
 	return &tl.StarGiftUnique{
 		Id:                 g.ID,
 		GiftId:             g.GiftID,
@@ -784,6 +1042,7 @@ func (r *Router) starGiftUniqueToTL(g store.UserStarGiftRow) *tl.StarGiftUnique 
 		Num:                num,
 		OwnerId:            &tl.PeerUser{UserId: g.ToUserID},
 		OwnerAddress:       tl.Ptr(store.FormatTONAddress(g.ToUserID)),
+		Attributes:         attrs,
 		GiftAddress:        tl.Ptr(store.FormatTONAddressBounceable(fmt.Sprintf("margelet-gift:%d", g.ID))),
 		AvailabilityIssued: num,
 		AvailabilityTotal:  1000,

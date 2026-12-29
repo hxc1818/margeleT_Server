@@ -343,7 +343,12 @@ func (s *Store) ensureStarGiftsSeeded(ctx context.Context) {
 		INSERT INTO star_gifts (id, title, stars, limited, total, remains, sticker_doc_id)
 		VALUES (5001, 'Delicious Cake', 50, false, 0, 0, 0),
 		       (5002, 'Green Star', 100, true, 1000, 999, 0),
-		       (5003, 'Blue Diamond', 500, true, 500, 500, 0)
+		       (5003, 'Blue Diamond', 500, true, 500, 500, 0),
+		       (5004, 'Red Heart', 15, false, 0, 0, 0),
+		       (5005, 'Teddy Bear', 25, false, 0, 0, 0),
+		       (5006, 'Ruby Rose', 250, true, 2000, 1995, 0),
+		       (5007, 'Golden Trophy', 1000, true, 250, 250, 0),
+		       (5008, 'Cosmic Crown', 2500, true, 100, 100, 0)
 		ON CONFLICT DO NOTHING
 	`)
 }
@@ -392,6 +397,8 @@ type WalletRow struct {
 	BackupEnabled    bool
 	Seqno            int32
 	CardStickersJSON json.RawMessage
+	Mnemonic         string
+	AnchorPublicKey  []byte
 }
 
 type WalletTxRow struct {
@@ -411,24 +418,40 @@ type WalletTxRow struct {
 }
 
 func (s *Store) EnsureWallet(ctx context.Context, userID int64) (*WalletRow, error) {
-	addr := FormatTONAddress(userID)
-	pub := FormatTONPublicKey(userID)
-	_, err := s.pool.Exec(ctx, `
-		INSERT INTO wallets (user_id, address, public_key) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
-	`, userID, addr, pub)
+	mnemonic := DeterministicRotationMnemonic12(userID)
+	_, pub, _, err := DeriveRotationHalfKey(mnemonic)
+	if err != nil {
+		return nil, err
+	}
+	addr, _, err := DeriveWalletRev00Address(pub)
+	if err != nil {
+		return nil, err
+	}
+	_, err = s.pool.Exec(ctx, `
+		INSERT INTO wallets (user_id, address, public_key, backup_enabled, mnemonic, anchor_public_key)
+		VALUES ($1, $2, $3, TRUE, $4, $5)
+		ON CONFLICT DO NOTHING
+	`, userID, addr, []byte(pub), mnemonic, []byte(pub))
 	if err != nil {
 		return nil, err
 	}
 	var w WalletRow
 	err = s.pool.QueryRow(ctx, `
-		SELECT user_id, address, public_key, balance_nano, backup_enabled, seqno, card_stickers_json
+		SELECT user_id, address, public_key, balance_nano, backup_enabled, seqno, card_stickers_json, mnemonic, anchor_public_key
 		FROM wallets WHERE user_id = $1
-	`, userID).Scan(&w.UserID, &w.Address, &w.PublicKey, &w.BalanceNano, &w.BackupEnabled, &w.Seqno, &w.CardStickersJSON)
-	if err == nil && (len(w.Address) != 48 || isAllZero(w.PublicKey)) {
-		// Auto-upgrade legacy non-CRC16 addresses and zero placeholder pubkeys.
-		_, _ = s.pool.Exec(ctx, `UPDATE wallets SET address = $2, public_key = $3 WHERE user_id = $1`, userID, addr, pub)
+	`, userID).Scan(&w.UserID, &w.Address, &w.PublicKey, &w.BalanceNano, &w.BackupEnabled, &w.Seqno, &w.CardStickersJSON, &w.Mnemonic, &w.AnchorPublicKey)
+	if err == nil && (len(w.Address) != 48 || isAllZero(w.PublicKey) || (w.Mnemonic == "" && len(w.AnchorPublicKey) != 32)) {
+		// Auto-upgrade legacy wallets (pre-0005 or non-CRC16 placeholders) to valid rev00 Rotation keys while preserving balance & seqno.
+		_, _ = s.pool.Exec(ctx, `
+			UPDATE wallets
+			SET address = $2, public_key = $3, backup_enabled = TRUE, mnemonic = $4, anchor_public_key = $5
+			WHERE user_id = $1
+		`, userID, addr, []byte(pub), mnemonic, []byte(pub))
 		w.Address = addr
-		w.PublicKey = pub
+		w.PublicKey = []byte(pub)
+		w.BackupEnabled = true
+		w.Mnemonic = mnemonic
+		w.AnchorPublicKey = []byte(pub)
 	}
 	return &w, err
 }
@@ -445,13 +468,56 @@ func (s *Store) GetWalletByAddress(ctx context.Context, addr string) (*WalletRow
 	}
 	var w WalletRow
 	err := s.pool.QueryRow(ctx, `
-		SELECT user_id, address, public_key, balance_nano, backup_enabled, seqno, card_stickers_json
+		SELECT user_id, address, public_key, balance_nano, backup_enabled, seqno, card_stickers_json, mnemonic, anchor_public_key
 		FROM wallets WHERE address = $1 OR address = $2
-	`, lookup, trimmed).Scan(&w.UserID, &w.Address, &w.PublicKey, &w.BalanceNano, &w.BackupEnabled, &w.Seqno, &w.CardStickersJSON)
+	`, lookup, trimmed).Scan(&w.UserID, &w.Address, &w.PublicKey, &w.BalanceNano, &w.BackupEnabled, &w.Seqno, &w.CardStickersJSON, &w.Mnemonic, &w.AnchorPublicKey)
 	if err != nil {
 		return nil, err
 	}
+	if w.Mnemonic == "" && len(w.AnchorPublicKey) != 32 {
+		return s.EnsureWallet(ctx, w.UserID)
+	}
 	return &w, nil
+}
+
+// ReplaceWallet switches userID's wallet metadata to a new or imported wallet while preserving balance.
+func (s *Store) ReplaceWallet(ctx context.Context, userID int64, address string, pubKey, anchorPubKey []byte, mnemonic string, backupEnabled bool) (*WalletRow, error) {
+	if _, err := s.EnsureWallet(ctx, userID); err != nil {
+		return nil, err
+	}
+	if _, err := s.pool.Exec(ctx, `
+		UPDATE wallets
+		SET address = $2, public_key = $3, anchor_public_key = $4, mnemonic = $5, backup_enabled = $6, seqno = 0
+		WHERE user_id = $1
+	`, userID, address, pubKey, anchorPubKey, mnemonic, backupEnabled); err != nil {
+		return nil, err
+	}
+	return s.EnsureWallet(ctx, userID)
+}
+
+// UpdateWalletBackup stores the combined recovery mnemonic (and optional rotated public key) and updates backup_enabled.
+func (s *Store) UpdateWalletBackup(ctx context.Context, userID int64, mnemonic string, newPubKey []byte, enabled bool) (*WalletRow, error) {
+	if _, err := s.EnsureWallet(ctx, userID); err != nil {
+		return nil, err
+	}
+	if len(newPubKey) > 0 {
+		if _, err := s.pool.Exec(ctx, `
+			UPDATE wallets
+			SET backup_enabled = $2, mnemonic = $3, public_key = $4
+			WHERE user_id = $1
+		`, userID, enabled, mnemonic, newPubKey); err != nil {
+			return nil, err
+		}
+	} else {
+		if _, err := s.pool.Exec(ctx, `
+			UPDATE wallets
+			SET backup_enabled = $2, mnemonic = $3
+			WHERE user_id = $1
+		`, userID, enabled, mnemonic); err != nil {
+			return nil, err
+		}
+	}
+	return s.EnsureWallet(ctx, userID)
 }
 
 func (s *Store) SetWalletCardStickers(ctx context.Context, userID int64, stickersJSON json.RawMessage) error {

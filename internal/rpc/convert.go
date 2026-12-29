@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"time"
 
@@ -260,6 +261,32 @@ func fileRowToDocument(f *store.FileRow) *tl.Document {
 }
 
 func (r *Router) messageRowToTL(m store.MessageRow) tl.MessageClass {
+	var fromID tl.PeerClass
+	if m.FromID != 0 {
+		fromID = &tl.PeerUser{UserId: m.FromID}
+	}
+	if m.MediaType == "service" {
+		var svc struct {
+			ActionTL string `json:"action_tl"`
+		}
+		if err := json.Unmarshal(m.MediaJSON, &svc); err == nil && svc.ActionTL != "" {
+			if raw, derr := base64.StdEncoding.DecodeString(svc.ActionTL); derr == nil {
+				if obj, uerr := tl.Unmarshal(raw); uerr == nil {
+					if act, ok := obj.(tl.MessageActionClass); ok {
+						return &tl.MessageService{
+							Out:    m.Out,
+							Id:     m.MsgID,
+							FromId: fromID,
+							PeerId: peerToTL(m.PeerType, m.PeerID),
+							Date:   int32(m.Date.Unix()),
+							Action: act,
+						}
+					}
+				}
+			}
+		}
+	}
+
 	var media tl.MessageMediaClass
 	if m.MediaType == "photo" {
 		var meta storedMediaMeta
@@ -326,11 +353,6 @@ func (r *Router) messageRowToTL(m store.MessageRow) tl.MessageClass {
 	var replyTo tl.MessageReplyHeaderClass
 	if m.ReplyToMsgID > 0 {
 		replyTo = &tl.MessageReplyHeader{ReplyToMsgId: tl.Ptr(m.ReplyToMsgID)}
-	}
-
-	var fromID tl.PeerClass
-	if m.FromID != 0 {
-		fromID = &tl.PeerUser{UserId: m.FromID}
 	}
 
 	return &tl.Message{

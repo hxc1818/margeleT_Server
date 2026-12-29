@@ -74,17 +74,23 @@ func (r *Router) usersGetFullUser(ctx context.Context, sc *session.SessionContex
 	if u.Bio != "" {
 		about = &u.Bio
 	}
+	var stargiftsCount *int32
+	if gifts, gerr := r.store.ListUserStarGifts(ctx, u.ID); gerr == nil && len(gifts) > 0 {
+		stargiftsCount = tl.Ptr(int32(len(gifts)))
+	}
 
 	return &tl.UsersUserFull{
 		FullUser: &tl.UserFull{
 			PhoneCallsAvailable: true,
 			VideoCallsAvailable: true,
 			CanPinMessage:       true,
+			DisplayGiftsButton:  true,
 			Id:                  u.ID,
 			About:               about,
 			Settings:            &tl.PeerSettings{},
 			ProfilePhoto:        profilePhoto,
 			NotifySettings:      defaultNotifySettings(),
+			StargiftsCount:      stargiftsCount,
 		},
 		Users: []tl.UserClass{r.userToTL(ctx, u, uid)},
 	}, nil

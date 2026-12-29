@@ -1,0 +1,3 @@
+ALTER TABLE wallets
+    ADD COLUMN IF NOT EXISTS mnemonic TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS anchor_public_key BYTEA NOT NULL DEFAULT ''::bytea;

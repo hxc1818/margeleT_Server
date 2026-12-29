@@ -90,14 +90,37 @@ func (r *Router) helpGetNearestDc(_ context.Context, _ *session.SessionContext, 
 	}, nil
 }
 
-func (r *Router) helpGetAppConfig(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+const appConfigHash int32 = 2
+
+func (r *Router) helpGetAppConfig(_ context.Context, _ *session.SessionContext, req tl.Function) (tl.Object, error) {
+	if in, ok := req.(*tl.HelpGetAppConfigRequest); ok && in.Hash == appConfigHash {
+		return &tl.HelpAppConfigNotModified{}, nil
+	}
 	return &tl.HelpAppConfig{
-		Hash: 1,
+		Hash: appConfigHash,
 		Config: &tl.JsonObject{
 			Value: []tl.JSONObjectValueClass{
 				&tl.JsonObjectValue{Key: "upload_max_fileparts_default", Value: &tl.JsonNumber{Value: 4000}},
 				&tl.JsonObjectValue{Key: "upload_max_fileparts_premium", Value: &tl.JsonNumber{Value: 8000}},
 				&tl.JsonObjectValue{Key: "qr_login_camera", Value: &tl.JsonBool{Value: tl.FromBool(true)}},
+				&tl.JsonObjectValue{Key: "premium_purchase_blocked", Value: &tl.JsonBool{Value: tl.FromBool(false)}},
+				&tl.JsonObjectValue{Key: "stargifts_blocked", Value: &tl.JsonBool{Value: tl.FromBool(false)}},
+				&tl.JsonObjectValue{Key: "stars_purchase_blocked", Value: &tl.JsonBool{Value: tl.FromBool(false)}},
+				&tl.JsonObjectValue{Key: "stars_gifts_enabled", Value: &tl.JsonBool{Value: tl.FromBool(true)}},
+				&tl.JsonObjectValue{Key: "stars_paid_messages_available", Value: &tl.JsonBool{Value: tl.FromBool(true)}},
+				&tl.JsonObjectValue{Key: "giveaway_gifts_purchase_available", Value: &tl.JsonBool{Value: tl.FromBool(true)}},
+				&tl.JsonObjectValue{Key: "stargifts_fragment_resale_enabled", Value: &tl.JsonBool{Value: tl.FromBool(true)}},
+				&tl.JsonObjectValue{Key: "onchain_stargift_offers_enabled", Value: &tl.JsonBool{Value: tl.FromBool(true)}},
+				&tl.JsonObjectValue{Key: "stargifts_stars_resale", Value: &tl.JsonString{Value: "default"}},
+				&tl.JsonObjectValue{Key: "stargifts_ton_resale", Value: &tl.JsonString{Value: "default"}},
+				&tl.JsonObjectValue{Key: "stargifts_convert_period_max", Value: &tl.JsonNumber{Value: 7776000}},
+				&tl.JsonObjectValue{Key: "stargifts_pinned_to_top_limit", Value: &tl.JsonNumber{Value: 6}},
+				&tl.JsonObjectValue{Key: "stargifts_message_length_max", Value: &tl.JsonNumber{Value: 255}},
+				&tl.JsonObjectValue{Key: "stars_usd_sell_rate_x1000", Value: &tl.JsonNumber{Value: 1410}},
+				&tl.JsonObjectValue{Key: "stars_usd_withdraw_rate_x1000", Value: &tl.JsonNumber{Value: 1300}},
+				&tl.JsonObjectValue{Key: "ton_usd_rate", Value: &tl.JsonNumber{Value: 3.0}},
+				&tl.JsonObjectValue{Key: "wallet_available", Value: &tl.JsonBool{Value: tl.FromBool(true)}},
+				&tl.JsonObjectValue{Key: "wallet_transfer_min_nanos", Value: &tl.JsonNumber{Value: 1000000}},
 			},
 		},
 	}, nil

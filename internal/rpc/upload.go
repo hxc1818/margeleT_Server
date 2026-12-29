@@ -88,6 +88,32 @@ func (r *Router) uploadGetFile(ctx context.Context, sc *session.SessionContext, 
 
 	f, err := r.store.GetFileByID(ctx, fileID)
 	if err != nil || f == nil {
+		if data := starGiftStickerBytes(fileID); len(data) > 0 {
+			off := in.Offset
+			if off < 0 {
+				off = 0
+			}
+			if off >= int64(len(data)) {
+				return &tl.UploadFile{
+					Type:  &tl.StorageFileWebp{},
+					Mtime: 1700000000,
+					Bytes: []byte{},
+				}, nil
+			}
+			limit := in.Limit
+			if limit <= 0 || limit > 1024*1024 {
+				limit = 512 * 1024
+			}
+			end := off + int64(limit)
+			if end > int64(len(data)) {
+				end = int64(len(data))
+			}
+			return &tl.UploadFile{
+				Type:  &tl.StorageFileWebp{},
+				Mtime: 1700000000,
+				Bytes: data[off:end],
+			}, nil
+		}
 		return nil, &session.RPCError{Code: 400, Message: "FILE_REFERENCE_EXPIRED"}
 	}
 	limit := int64(in.Limit)
