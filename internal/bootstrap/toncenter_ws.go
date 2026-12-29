@@ -74,7 +74,7 @@ func handleToncenterWS(w http.ResponseWriter, r *http.Request) {
 					ack["id"] = id
 				}
 				if opName, ok := msg["operation"].(string); ok && strings.EqualFold(opName, "ping") {
-					ack = map[string]any{"type": "pong", "status": "ok"}
+					ack = map[string]any{"status": "pong"}
 					if id, ok := msg["id"]; ok {
 						ack["id"] = id
 					}

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hxc1818/margeleT_Server/internal/store"
 	"github.com/hxc1818/margeleT_Server/pkg/mtproto/session"
 	"github.com/hxc1818/margeleT_Server/pkg/tl"
 )
@@ -83,11 +84,68 @@ func (r *Router) walletGetState(ctx context.Context, sc *session.SessionContext,
 	}, nil
 }
 
-func (r *Router) walletGetUserAddresses(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) walletGetUserAddresses(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.WalletUserAddresses{}, nil
+	in, _ := req.(*tl.WalletGetUserAddressesRequest)
+	addrs := make([]tl.WalletUserAddressClass, 0)
+	seenUsers := make(map[int64]bool)
+	seenAddrs := make(map[string]bool)
+	users := make([]tl.UserClass, 0)
+
+	addWallet := func(w *store.WalletRow) {
+		if w == nil || seenAddrs[w.Address] {
+			return
+		}
+		seenAddrs[w.Address] = true
+		targetUID := w.UserID
+		addrs = append(addrs, &tl.WalletUserAddress{
+			UserId:    tl.Ptr(targetUID),
+			Address:   w.Address,
+			PublicKey: w.PublicKey,
+		})
+		if !seenUsers[targetUID] {
+			seenUsers[targetUID] = true
+			if u, err := r.store.GetUserByID(ctx, targetUID); err == nil && u != nil {
+				users = append(users, r.userToTL(ctx, u, uid))
+			}
+		}
+	}
+
+	if in != nil {
+		for _, iu := range in.Id {
+			var targetUID int64
+			switch v := iu.(type) {
+			case *tl.InputUserSelf:
+				targetUID = uid
+			case *tl.InputUser:
+				targetUID = v.UserId
+			case *tl.InputUserFromMessage:
+				targetUID = v.UserId
+			}
+			if targetUID == 0 {
+				continue
+			}
+			if w, err := r.store.EnsureWallet(ctx, targetUID); err == nil {
+				addWallet(w)
+			}
+		}
+		for _, addr := range in.Addresses {
+			addr = strings.TrimSpace(addr)
+			if addr == "" {
+				continue
+			}
+			if w, err := r.store.GetWalletByAddress(ctx, addr); err == nil {
+				addWallet(w)
+			}
+		}
+	}
+	return &tl.WalletUserAddresses{
+		Addresses: addrs,
+		Users:     users,
+	}, nil
 }
 
 func (r *Router) walletGetTransactions(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
@@ -492,7 +550,19 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 	case strings.Contains(ep, "traces"):
 		resp = map[string]any{"traces": []any{}, "address_book": map[string]any{}}
 	case strings.Contains(ep, "masterchaininfo"):
-		resp = map[string]any{"last": map[string]any{"seqno": now}}
+		zeroHash := "0000000000000000000000000000000000000000000000000000000000000000"
+		blk := map[string]any{
+			"workchain": -1,
+			"shard":     "-9223372036854775808",
+			"seqno":     now,
+			"root_hash": zeroHash,
+			"file_hash": zeroHash,
+		}
+		resp = map[string]any{
+			"last":       blk,
+			"init":       blk,
+			"sync_utime": now,
+		}
 	case strings.Contains(ep, "message"):
 		resp = map[string]any{"message_hash": randomHex(32), "message_hash_norm": randomHex(32)}
 	default:

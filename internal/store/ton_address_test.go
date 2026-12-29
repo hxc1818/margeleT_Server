@@ -30,4 +30,8 @@ func TestFormatTONAddress(t *testing.T) {
 	if gotCRC != wantCRC {
 		t.Fatalf("CRC16 mismatch: got 0x%04x, want 0x%04x", gotCRC, wantCRC)
 	}
+	pub := FormatTONPublicKey(1000002)
+	if len(pub) != 32 || isAllZero(pub) {
+		t.Fatalf("expected non-zero 32-byte Ed25519 pubkey, got len=%d", len(pub))
+	}
 }

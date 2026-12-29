@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -377,9 +378,31 @@ func FormatTONAddress(userID int64) string {
 	return base64.RawURLEncoding.EncodeToString(raw[:])
 }
 
+// FormatTONPublicKey returns a deterministic valid 32-byte Ed25519 public key for userID.
+func FormatTONPublicKey(userID int64) []byte {
+	seed := sha256.Sum256([]byte(fmt.Sprintf("margelet-wallet-ed25519:%d", userID)))
+	priv := ed25519.NewKeyFromSeed(seed[:])
+	pub := priv.Public().(ed25519.PublicKey)
+	out := make([]byte, len(pub))
+	copy(out, pub)
+	return out
+}
+
+func isAllZero(b []byte) bool {
+	if len(b) == 0 {
+		return true
+	}
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Store) EnsureWallet(ctx context.Context, userID int64) (*WalletRow, error) {
 	addr := FormatTONAddress(userID)
-	pub := make([]byte, 32)
+	pub := FormatTONPublicKey(userID)
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO wallets (user_id, address, public_key) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
 	`, userID, addr, pub)
@@ -390,12 +413,24 @@ func (s *Store) EnsureWallet(ctx context.Context, userID int64) (*WalletRow, err
 	err = s.pool.QueryRow(ctx, `
 		SELECT user_id, address, public_key, balance_nano, backup_enabled FROM wallets WHERE user_id = $1
 	`, userID).Scan(&w.UserID, &w.Address, &w.PublicKey, &w.BalanceNano, &w.BackupEnabled)
-	if err == nil && len(w.Address) != 48 {
-		// Auto-upgrade legacy non-CRC16 addresses so WalletEngine2 accepts them.
-		_, _ = s.pool.Exec(ctx, `UPDATE wallets SET address = $2 WHERE user_id = $1`, userID, addr)
+	if err == nil && (len(w.Address) != 48 || isAllZero(w.PublicKey)) {
+		// Auto-upgrade legacy non-CRC16 addresses and zero placeholder pubkeys.
+		_, _ = s.pool.Exec(ctx, `UPDATE wallets SET address = $2, public_key = $3 WHERE user_id = $1`, userID, addr, pub)
 		w.Address = addr
+		w.PublicKey = pub
 	}
 	return &w, err
+}
+
+func (s *Store) GetWalletByAddress(ctx context.Context, addr string) (*WalletRow, error) {
+	var w WalletRow
+	err := s.pool.QueryRow(ctx, `
+		SELECT user_id, address, public_key, balance_nano, backup_enabled FROM wallets WHERE address = $1
+	`, addr).Scan(&w.UserID, &w.Address, &w.PublicKey, &w.BalanceNano, &w.BackupEnabled)
+	if err != nil {
+		return nil, err
+	}
+	return &w, nil
 }
 
 func (s *Store) AddWalletTransfer(ctx context.Context, userID int64, toAddr string, amountNano int64, comment string) (*WalletTxRow, error) {
