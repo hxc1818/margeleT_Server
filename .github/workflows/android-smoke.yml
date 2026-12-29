@@ -53,7 +53,8 @@ jobs:
           profile: pixel_6
           ram-size: 4096M
           heap-size: 512M
-          emulator-options: -no-snapshot -gpu swiftshader_indirect -noaudio -no-boot-anim
+          emulator-boot-timeout: 240
+          emulator-options: -no-window -no-snapshot -gpu swiftshader_indirect -noaudio -no-boot-anim
           script: |
             set -e
             mkdir -p /tmp/smoke /tmp/margelet-data
