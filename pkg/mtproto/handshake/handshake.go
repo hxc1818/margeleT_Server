@@ -92,10 +92,12 @@ func (h *Handler) HandlePacket(ctx context.Context, pkt []byte) ([]byte, error) 
 		resp, err = h.onReqDHParams(req)
 	case *tl.SetClientDHParamsRequest:
 		resp, err = h.onSetClientDHParams(ctx, req)
+	case *tl.MsgsAck:
+		return nil, nil
 	default:
 		return nil, fmt.Errorf("handshake: unexpected unencrypted object %T (0x%08x)", obj, obj.TypeID())
 	}
-	if err != nil {
+	if err != nil || resp == nil {
 		return nil, err
 	}
 

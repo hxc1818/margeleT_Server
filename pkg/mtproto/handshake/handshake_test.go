@@ -171,3 +171,70 @@ func TestHandshakeFullRoundTrip(t *testing.T) {
 		t.Fatalf("auth_key_id mismatch")
 	}
 }
+
+func TestHandshakeIgnoresUnencryptedMsgsAck(t *testing.T) {
+	rsaKey, err := crypto.GenerateRSA2048()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &memAuthStore{}
+	h := NewHandler(rsaKey, store)
+	ctx := context.Background()
+
+	// Real mobile tgnet sends unencrypted msgs_ack during/around DH handshake.
+	ackResp, err := h.HandlePacket(ctx, wrapUnencrypted(&tl.MsgsAck{MsgIds: []int64{12345}}))
+	if err != nil {
+		t.Fatalf("unexpected error on unencrypted MsgsAck: %v", err)
+	}
+	if ackResp != nil {
+		t.Fatalf("expected nil response for unencrypted MsgsAck, got %d bytes", len(ackResp))
+	}
+
+	// Ensure interleaving MsgsAck between ReqPqMulti and ReqDHParams still completes cleanly.
+	var nonce [16]byte
+	_, _ = rand.Read(nonce[:])
+	resPkt, err := h.HandlePacket(ctx, wrapUnencrypted(&tl.ReqPqMultiRequest{Nonce: nonce}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resPQ := unwrapUnencrypted(t, resPkt).(*tl.ResPQ)
+
+	if ackResp, err := h.HandlePacket(ctx, wrapUnencrypted(&tl.MsgsAck{MsgIds: []int64{int64(resPQ.ServerNonce[0])}})); err != nil || ackResp != nil {
+		t.Fatalf("expected (nil, nil) on interleaved MsgsAck, got (%v, %v)", ackResp, err)
+	}
+
+	p, q, err := crypto.FactorPQ([]byte(resPQ.Pq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var newNonce [32]byte
+	_, _ = rand.Read(newNonce[:])
+	innerPQ, err := tl.Marshal(&tl.PQInnerDataDc{
+		Pq:          resPQ.Pq,
+		P:           string(p),
+		Q:           string(q),
+		Nonce:       nonce,
+		ServerNonce: resPQ.ServerNonce,
+		NewNonce:    newNonce,
+		Dc:          2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encData, err := crypto.RSAPadEncrypt(&rsaKey.Private.PublicKey, innerPQ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dhPkt, err := h.HandlePacket(ctx, wrapUnencrypted(&tl.ReqDHParamsRequest{
+		Nonce:                nonce,
+		ServerNonce:          resPQ.ServerNonce,
+		P:                    string(p),
+		Q:                    string(q),
+		PublicKeyFingerprint: rsaKey.Fingerprint,
+		EncryptedData:        string(encData),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unwrapUnencrypted(t, dhPkt).(*tl.ServerDHParamsOk)
+}

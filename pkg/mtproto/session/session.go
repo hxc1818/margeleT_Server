@@ -243,8 +243,10 @@ func (s *Server) ServeConn(ctx context.Context, rawConn *transport.Conn) {
 				s.logger.Printf("mtproto handshake error (%v): %v", rawConn.RemoteAddr(), err)
 				return
 			}
-			if err := rawConn.WritePacket(respPkt); err != nil {
-				return
+			if len(respPkt) > 0 {
+				if err := rawConn.WritePacket(respPkt); err != nil {
+					return
+				}
 			}
 			continue
 		}
