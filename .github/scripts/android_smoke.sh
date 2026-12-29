@@ -165,18 +165,23 @@ phone_field = find_node(nodes, "Phone number")
 if phone_field and "EditText" in phone_field["cls"]:
     tap(phone_field["cx"], phone_field["cy"])
     time.sleep(0.5)
+    # Delete exact digit count of existing text so backspace never jumps into Country code
+    ndigits = sum(ch.isdigit() for ch in phone_field["text"])
     adb("shell", "input", "keyevent", "KEYCODE_MOVE_END")
-    for _ in range(20):
+    for _ in range(ndigits):
         adb("shell", "input", "keyevent", "KEYCODE_DEL")
+    time.sleep(0.3)
     adb("shell", "input", "text", "5550001234")
 else:
     edits = [n for n in nodes if "EditText" in n["cls"]]
     if len(edits) >= 2:
         tap(edits[1]["cx"], edits[1]["cy"])
         time.sleep(0.5)
+        ndigits = sum(ch.isdigit() for ch in edits[1]["text"])
         adb("shell", "input", "keyevent", "KEYCODE_MOVE_END")
-        for _ in range(20):
+        for _ in range(ndigits):
             adb("shell", "input", "keyevent", "KEYCODE_DEL")
+        time.sleep(0.3)
         adb("shell", "input", "text", "5550001234")
 
 time.sleep(1)
