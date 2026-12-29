@@ -1,0 +1,702 @@
+package e2e
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha1"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/hxc1818/margeleT_Server/internal/blob"
+	"github.com/hxc1818/margeleT_Server/internal/bootstrap"
+	"github.com/hxc1818/margeleT_Server/internal/bus"
+	"github.com/hxc1818/margeleT_Server/internal/config"
+	"github.com/hxc1818/margeleT_Server/internal/rpc"
+	"github.com/hxc1818/margeleT_Server/internal/store"
+	"github.com/hxc1818/margeleT_Server/pkg/mtproto/crypto"
+	"github.com/hxc1818/margeleT_Server/pkg/mtproto/session"
+	"github.com/hxc1818/margeleT_Server/pkg/mtproto/transport"
+	"github.com/hxc1818/margeleT_Server/pkg/tl"
+)
+
+type captureCodeSender struct {
+	mu    sync.Mutex
+	codes map[string]string
+}
+
+func (c *captureCodeSender) SendCode(_ context.Context, phone, code, _ string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.codes[phone] = code
+	return nil
+}
+
+func (c *captureCodeSender) Get(phone string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.codes[phone]
+}
+
+type mtpClient struct {
+	conn      *transport.Conn
+	authKey   []byte
+	authKeyID int64
+	salt      int64
+	sessionID int64
+
+	mu      sync.Mutex
+	seq     int32
+	lastID  int64
+	inited  bool
+	pending map[int64]chan tl.Object
+
+	newSessCh chan *tl.NewSessionCreated
+	pushCh    chan tl.Object
+	closed    chan struct{}
+}
+
+func dialMTPClient(t *testing.T, addr string, dcID int32, rsaPub *rsa.PublicKey, rsaFP int64) *mtpClient {
+	t.Helper()
+	raw, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial %s: %v", addr, err)
+	}
+	tc, err := transport.DialClientConn(raw, transport.ModePaddedIntermediate, true, int16(dcID))
+	if err != nil {
+		t.Fatalf("DialClientConn: %v", err)
+	}
+
+	var sidBuf [8]byte
+	_, _ = rand.Read(sidBuf[:])
+	c := &mtpClient{
+		conn:      tc,
+		sessionID: int64(binary.LittleEndian.Uint64(sidBuf[:])),
+		pending:   make(map[int64]chan tl.Object),
+		newSessCh: make(chan *tl.NewSessionCreated, 8),
+		pushCh:    make(chan tl.Object, 64),
+		closed:    make(chan struct{}),
+	}
+
+	// Perform full DH handshake
+	var nonce [16]byte
+	_, _ = rand.Read(nonce[:])
+
+	sendUnenc := func(obj tl.Object) tl.Object {
+		body, err := tl.Marshal(obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pkt := make([]byte, 20+len(body))
+		binary.LittleEndian.PutUint64(pkt[8:16], uint64(c.nextMsgID()))
+		binary.LittleEndian.PutUint32(pkt[16:20], uint32(len(body)))
+		copy(pkt[20:], body)
+		if err := tc.WritePacket(pkt); err != nil {
+			t.Fatal(err)
+		}
+		respPkt, err := tc.ReadPacket()
+		if err != nil {
+			t.Fatal(err)
+		}
+		msgLen := int(binary.LittleEndian.Uint32(respPkt[16:20]))
+		out, err := tl.Unmarshal(respPkt[20 : 20+msgLen])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	resPQ := sendUnenc(&tl.ReqPqMultiRequest{Nonce: nonce}).(*tl.ResPQ)
+	p, q, err := crypto.FactorPQ([]byte(resPQ.Pq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var newNonce [32]byte
+	_, _ = rand.Read(newNonce[:])
+
+	innerPQ, err := tl.Marshal(&tl.PQInnerDataDc{
+		Pq:          resPQ.Pq,
+		P:           string(p),
+		Q:           string(q),
+		Nonce:       nonce,
+		ServerNonce: resPQ.ServerNonce,
+		NewNonce:    newNonce,
+		Dc:          dcID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encPQ, err := crypto.RSAPadEncrypt(rsaPub, innerPQ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dhParams := sendUnenc(&tl.ReqDHParamsRequest{
+		Nonce:                nonce,
+		ServerNonce:          resPQ.ServerNonce,
+		P:                    string(p),
+		Q:                    string(q),
+		PublicKeyFingerprint: rsaFP,
+		EncryptedData:        string(encPQ),
+	}).(*tl.ServerDHParamsOk)
+
+	tmpKey, tmpIV := crypto.DeriveTmpAESKeyIV(newNonce, resPQ.ServerNonce)
+	plainAnswer, err := crypto.DecryptIGE(tmpKey[:], tmpIV[:], []byte(dhParams.EncryptedAnswer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvDHObj, err := tl.Unmarshal(plainAnswer[20:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvDH := srvDHObj.(*tl.ServerDHInnerData)
+
+	bPriv, gb, err := crypto.GenerateDHKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	authKey, err := crypto.ComputeDHSharedKey(bPriv, []byte(srvDH.GA))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	clientDHBytes, err := tl.Marshal(&tl.ClientDHInnerData{
+		Nonce:       nonce,
+		ServerNonce: resPQ.ServerNonce,
+		RetryId:     0,
+		GB:          string(gb),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha1.Sum(clientDHBytes)
+	rawClientDH := append(sum[:], clientDHBytes...)
+	if rem := len(rawClientDH) % 16; rem != 0 {
+		rawClientDH = append(rawClientDH, make([]byte, 16-rem)...)
+	}
+	encClientDH, err := crypto.EncryptIGE(tmpKey[:], tmpIV[:], rawClientDH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dhGen := sendUnenc(&tl.SetClientDHParamsRequest{
+		Nonce:         nonce,
+		ServerNonce:   resPQ.ServerNonce,
+		EncryptedData: string(encClientDH),
+	}).(*tl.DhGenOk)
+	wantHash := crypto.ComputeNewNonceHash(newNonce, 1, authKey)
+	if dhGen.NewNonceHash1 != wantHash {
+		t.Fatalf("client dh_gen_ok hash mismatch")
+	}
+
+	c.authKey = authKey
+	c.authKeyID = crypto.AuthKeyID(authKey)
+	c.salt = crypto.InitialServerSalt(newNonce, resPQ.ServerNonce)
+
+	go c.readLoop()
+	return c
+}
+
+func (c *mtpClient) Close() {
+	_ = c.conn.Close()
+}
+
+func (c *mtpClient) nextMsgID() int64 {
+	now := time.Now().Unix() << 32
+	id := now &^ 3
+	if id <= c.lastID {
+		id = c.lastID + 4
+	}
+	c.lastID = id
+	return id
+}
+
+func (c *mtpClient) readLoop() {
+	defer close(c.closed)
+	for {
+		pkt, err := c.conn.ReadPacket()
+		if err != nil {
+			return
+		}
+		if len(pkt) < 24 {
+			continue
+		}
+		env, err := crypto.DecryptMessage(c.authKey, pkt, true)
+		if err != nil {
+			return
+		}
+		obj, err := tl.Unmarshal(env.Payload)
+		if err != nil {
+			continue
+		}
+		c.handleIncoming(obj)
+	}
+}
+
+func (c *mtpClient) handleIncoming(obj tl.Object) {
+	switch v := obj.(type) {
+	case *tl.MsgContainer:
+		for _, m := range v.Messages {
+			c.handleIncoming(m.Body)
+		}
+	case *tl.GzipPacked:
+		if v.Inner != nil {
+			c.handleIncoming(v.Inner)
+		}
+	case *tl.NewSessionCreated:
+		select {
+		case c.newSessCh <- v:
+		default:
+		}
+	case *tl.BadServerSalt:
+		c.mu.Lock()
+		c.salt = v.NewServerSalt
+		c.mu.Unlock()
+	case *tl.RPCResult:
+		res := v.Result
+		if gz, ok := res.(*tl.GzipPacked); ok && gz.Inner != nil {
+			res = gz.Inner
+		}
+		c.mu.Lock()
+		ch := c.pending[v.ReqMsgID]
+		delete(c.pending, v.ReqMsgID)
+		c.mu.Unlock()
+		if ch != nil {
+			ch <- res
+		}
+	default:
+		select {
+		case c.pushCh <- obj:
+		default:
+		}
+	}
+}
+
+func (c *mtpClient) Invoke(fn tl.Function) (tl.Object, error) {
+	c.mu.Lock()
+	var reqObj tl.Object = fn
+	if !c.inited {
+		c.inited = true
+		reqObj = &tl.InvokeWithLayerRequest{
+			Layer: tl.Layer,
+			Query: &tl.InitConnectionRequest{
+				ApiId:          17349,
+				DeviceModel:    "E2E-Test",
+				SystemVersion:  "Windows 11",
+				AppVersion:     "6.0.0",
+				SystemLangCode: "en",
+				LangPack:       "tdesktop",
+				LangCode:       "en",
+				Query:          fn,
+			},
+		}
+	}
+	payload, err := tl.Marshal(reqObj)
+	if err != nil {
+		c.mu.Unlock()
+		return nil, err
+	}
+	msgID := c.nextMsgID()
+	seqNo := c.seq*2 + 1
+	c.seq++
+	salt := c.salt
+	ch := make(chan tl.Object, 1)
+	c.pending[msgID] = ch
+	c.mu.Unlock()
+
+	var padRand [64]byte
+	_, _ = rand.Read(padRand[:])
+	pkt, err := crypto.EncryptMessage(c.authKey, salt, c.sessionID, msgID, seqNo, payload, false, padRand[:])
+	if err != nil {
+		return nil, err
+	}
+	if err := c.conn.WritePacket(pkt); err != nil {
+		return nil, err
+	}
+	select {
+	case res := <-ch:
+		if re, ok := res.(*tl.RpcError); ok {
+			return nil, &session.RPCError{Code: re.ErrorCode, Message: re.ErrorMessage}
+		}
+		return res, nil
+	case <-time.After(10 * time.Second):
+		return nil, fmt.Errorf("timeout waiting for rpc_result (%s)", fn.MethodName())
+	}
+}
+
+func TestMTProtoEndToEnd(t *testing.T) {
+	tmp := t.TempDir()
+	epg, err := store.StartEmbeddedPG(filepath.Join(tmp, "pg"))
+	if err != nil {
+		t.Fatalf("StartEmbeddedPG: %v", err)
+	}
+	defer func() { _ = epg.Stop() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := store.Open(ctx, epg.DSN)
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer st.Close()
+
+	bs, err := blob.NewLocalStore(filepath.Join(tmp, "blobs"))
+	if err != nil {
+		t.Fatalf("NewLocalStore: %v", err)
+	}
+
+	rsaKey, err := crypto.GenerateRSA2048()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpLn.Close()
+	tcpAddr := tcpLn.Addr().(*net.TCPAddr)
+
+	cfg := &config.Config{
+		MTProtoAddr:   tcpLn.Addr().String(),
+		AdvertiseHost: "127.0.0.1",
+		AdvertisePort: int32(tcpAddr.Port),
+		DCID:          2,
+		ServerName:    "margeleT E2E",
+	}
+
+	eb := bus.NewEventBus()
+	codes := &captureCodeSender{codes: make(map[string]string)}
+	router := rpc.NewRouter(cfg, st, bs, eb, codes, log.New(io.Discard, "", 0))
+
+	cov := router.Coverage()
+	if cov.Total != 913 || cov.Implemented < 95 {
+		t.Fatalf("unexpected RPC coverage: %d / %d", cov.Implemented, cov.Total)
+	}
+
+	mtpSrv := session.NewServer(rsaKey, st, eb, router, log.New(io.Discard, "", 0))
+	go func() {
+		for {
+			conn, err := tcpLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				tc, err := transport.AcceptServerConn(c)
+				if err != nil {
+					_ = c.Close()
+					return
+				}
+				mtpSrv.ServeConn(ctx, tc)
+			}(conn)
+		}
+	}()
+
+	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpSrv := httptest.NewServer(bootstrap.NewHandler([]bootstrap.ServerEntry{
+		{
+			ID:             "e2e-dc2",
+			Name:           cfg.ServerName,
+			DCID:           cfg.DCID,
+			Host:           cfg.AdvertiseHost,
+			Port:           int(cfg.AdvertisePort),
+			RSAPublicKey:   rsaKey.PublicPEM,
+			RSAFingerprint: rsaKey.Fingerprint,
+		},
+	}, edPriv))
+	defer httpSrv.Close()
+
+	// 1. Bootstrap server discovery + Ed25519 signature check
+	resp, err := http.Get(httpSrv.URL + "/servers.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	sigBytes, err := base64.StdEncoding.DecodeString(resp.Header.Get("X-MargeleT-Signature"))
+	if err != nil || !ed25519.Verify(edPub, bodyBytes, sigBytes) {
+		t.Fatalf("bootstrap Ed25519 signature verification failed")
+	}
+	var srvList bootstrap.ServerListResponse
+	if err := json.Unmarshal(bodyBytes, &srvList); err != nil || len(srvList.Servers) != 1 {
+		t.Fatalf("invalid servers.json: %v", err)
+	}
+	entry := srvList.Servers[0]
+	block, _ := pem.Decode([]byte(entry.RSAPublicKey))
+	pubKey, err := x509.ParsePKCS1PublicKey(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Dial Alice & Bob over Obfuscated2 + Padded Intermediate
+	addr := fmt.Sprintf("%s:%d", entry.Host, entry.Port)
+	cliA := dialMTPClient(t, addr, entry.DCID, pubKey, entry.RSAFingerprint)
+	defer cliA.Close()
+	cliB := dialMTPClient(t, addr, entry.DCID, pubKey, entry.RSAFingerprint)
+	defer cliB.Close()
+
+	// 3. help.getConfig + new_session_created
+	cfgObj, err := cliA.Invoke(&tl.HelpGetConfigRequest{})
+	if err != nil {
+		t.Fatalf("help.getConfig: %v", err)
+	}
+	tlCfg := cfgObj.(*tl.Config)
+	if tlCfg.ThisDc != 2 {
+		t.Fatalf("expected ThisDc=2, got %d", tlCfg.ThisDc)
+	}
+	select {
+	case <-cliA.newSessCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected new_session_created on first encrypted call")
+	}
+
+	// 4. Register Alice (+15550001001) and Bob (+15550001002)
+	registerUser := func(cli *mtpClient, phone, first, last, username string) *tl.User {
+		sentObj, err := cli.Invoke(&tl.AuthSendCodeRequest{
+			PhoneNumber: phone,
+			ApiId:       17349,
+			ApiHash:     "test",
+			Settings:    &tl.CodeSettings{},
+		})
+		if err != nil {
+			t.Fatalf("auth.sendCode %s: %v", phone, err)
+		}
+		sent := sentObj.(*tl.AuthSentCode)
+		normPhone := phone[1:]
+		code := codes.Get(normPhone)
+		if len(code) != 5 {
+			t.Fatalf("expected 5-digit code for %s, got %q", normPhone, code)
+		}
+		// SignIn before signup should return PHONE_NUMBER_UNOCCUPIED
+		_, err = cli.Invoke(&tl.AuthSignInRequest{
+			PhoneNumber:   phone,
+			PhoneCodeHash: sent.PhoneCodeHash,
+			PhoneCode:     tl.Ptr(code),
+		})
+		if err == nil {
+			t.Fatalf("expected PHONE_NUMBER_UNOCCUPIED")
+		}
+		authObj, err := cli.Invoke(&tl.AuthSignUpRequest{
+			PhoneNumber:   phone,
+			PhoneCodeHash: sent.PhoneCodeHash,
+			FirstName:     first,
+			LastName:      last,
+		})
+		if err != nil {
+			t.Fatalf("auth.signUp %s: %v", phone, err)
+		}
+		u := authObj.(*tl.AuthAuthorization).User.(*tl.User)
+		if u.Id == 0 {
+			t.Fatalf("expected non-zero user id")
+		}
+		updU, err := cli.Invoke(&tl.AccountUpdateUsernameRequest{Username: username})
+		if err != nil {
+			t.Fatalf("updateUsername %s: %v", username, err)
+		}
+		return updU.(*tl.User)
+	}
+
+	alice := registerUser(cliA, "+15550001001", "Alice", "Tester", "alice")
+	bob := registerUser(cliB, "+15550001002", "Bob", "Tester", "bob")
+
+	// Resolve Bob's username from Alice
+	resObj, err := cliA.Invoke(&tl.ContactsResolveUsernameRequest{Username: "bob"})
+	if err != nil {
+		t.Fatalf("resolveUsername: %v", err)
+	}
+	resPeer := resObj.(*tl.ContactsResolvedPeer)
+	if resPeer.Peer.(*tl.PeerUser).UserId != bob.Id {
+		t.Fatalf("resolved wrong user ID")
+	}
+
+	// 5. Direct message + live push + readHistory + updates.getDifference
+	bobPeer := &tl.InputPeerUser{UserId: bob.Id, AccessHash: *bob.AccessHash}
+	alicePeer := &tl.InputPeerUser{UserId: alice.Id, AccessHash: *alice.AccessHash}
+
+	if _, err := cliA.Invoke(&tl.MessagesSendMessageRequest{
+		Peer:     bobPeer,
+		Message:  "Hello Bob from Layer 237!",
+		RandomId: 10001,
+	}); err != nil {
+		t.Fatalf("sendMessage: %v", err)
+	}
+
+	// Wait for live push on cliB
+	var pushedMsg *tl.Message
+	deadline := time.After(5 * time.Second)
+	for pushedMsg == nil {
+		select {
+		case p := <-cliB.pushCh:
+			if upds, ok := p.(*tl.Updates); ok {
+				for _, u := range upds.Updates {
+					if unm, ok := u.(*tl.UpdateNewMessage); ok {
+						if m, ok := unm.Message.(*tl.Message); ok && m.Message == "Hello Bob from Layer 237!" {
+							pushedMsg = m
+						}
+					}
+				}
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for live UpdateNewMessage push to Bob")
+		}
+	}
+
+	// Bob checks getHistory & readHistory
+	histObj, err := cliB.Invoke(&tl.MessagesGetHistoryRequest{Peer: alicePeer, Limit: 10})
+	if err != nil {
+		t.Fatalf("getHistory: %v", err)
+	}
+	hist := histObj.(*tl.MessagesMessages)
+	if len(hist.Messages) == 0 || hist.Messages[0].(*tl.Message).Message != "Hello Bob from Layer 237!" {
+		t.Fatalf("unexpected history on Bob: %+v", hist.Messages)
+	}
+
+	if _, err := cliB.Invoke(&tl.MessagesReadHistoryRequest{Peer: alicePeer, MaxId: pushedMsg.Id}); err != nil {
+		t.Fatalf("readHistory: %v", err)
+	}
+
+	diffObj, err := cliB.Invoke(&tl.UpdatesGetDifferenceRequest{Pts: 1, Date: int32(time.Now().Unix()), Qts: 0})
+	if err != nil {
+		t.Fatalf("getDifference: %v", err)
+	}
+	diff := diffObj.(*tl.UpdatesDifference)
+	if len(diff.NewMessages) == 0 {
+		t.Fatalf("expected non-empty UpdatesDifference.NewMessages")
+	}
+
+	// 6. Multi-part file upload + media message + download + SHA-256 verification
+	fileData := make([]byte, 150*1024)
+	_, _ = rand.Read(fileData)
+	wantSHA := sha256.Sum256(fileData)
+
+	const partSize = 64 * 1024
+	const clientFileID int64 = 888777666
+	parts := int32((len(fileData) + partSize - 1) / partSize)
+	for i := int32(0); i < parts; i++ {
+		start := int(i) * partSize
+		end := start + partSize
+		if end > len(fileData) {
+			end = len(fileData)
+		}
+		if _, err := cliA.Invoke(&tl.UploadSaveFilePartRequest{
+			FileId:   clientFileID,
+			FilePart: i,
+			Bytes:    fileData[start:end],
+		}); err != nil {
+			t.Fatalf("saveFilePart %d: %v", i, err)
+		}
+	}
+
+	sendMediaRes, err := cliA.Invoke(&tl.MessagesSendMediaRequest{
+		Peer: bobPeer,
+		Media: &tl.InputMediaUploadedDocument{
+			File:     &tl.InputFile{Id: clientFileID, Parts: parts, Name: "secret.bin"},
+			MimeType: "application/octet-stream",
+			Attributes: []tl.DocumentAttributeClass{
+				&tl.DocumentAttributeFilename{FileName: "secret.bin"},
+			},
+		},
+		Message:  "Attachment",
+		RandomId: 10002,
+	})
+	if err != nil {
+		t.Fatalf("sendMedia: %v", err)
+	}
+	_ = sendMediaRes
+
+	// Bob fetches history and downloads document via upload.getFile
+	hist2 := func() *tl.MessagesMessages {
+		o, err := cliB.Invoke(&tl.MessagesGetHistoryRequest{Peer: alicePeer, Limit: 5})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return o.(*tl.MessagesMessages)
+	}()
+	var doc *tl.Document
+	for _, m := range hist2.Messages {
+		msg := m.(*tl.Message)
+		if md, ok := msg.Media.(*tl.MessageMediaDocument); ok {
+			doc = md.Document.(*tl.Document)
+			break
+		}
+	}
+	if doc == nil || doc.Size != int64(len(fileData)) {
+		t.Fatalf("uploaded document missing or size mismatch: %+v", doc)
+	}
+
+	var downloaded bytes.Buffer
+	var off int64
+	for off < doc.Size {
+		ufObj, err := cliB.Invoke(&tl.UploadGetFileRequest{
+			Location: &tl.InputDocumentFileLocation{
+				Id:            doc.Id,
+				AccessHash:    doc.AccessHash,
+				FileReference: doc.FileReference,
+			},
+			Offset: off,
+			Limit:  64 * 1024,
+		})
+		if err != nil {
+			t.Fatalf("upload.getFile offset=%d: %v", off, err)
+		}
+		uf := ufObj.(*tl.UploadFile)
+		if len(uf.Bytes) == 0 {
+			break
+		}
+		downloaded.Write(uf.Bytes)
+		off += int64(len(uf.Bytes))
+	}
+	gotSHA := sha256.Sum256(downloaded.Bytes())
+	if gotSHA != wantSHA {
+		t.Fatalf("downloaded file SHA-256 mismatch (got %d bytes, want %d)", downloaded.Len(), len(fileData))
+	}
+
+	// 7. Basic group chat
+	invObj, err := cliA.Invoke(&tl.MessagesCreateChatRequest{
+		Users: []tl.InputUserClass{
+			&tl.InputUser{UserId: bob.Id, AccessHash: *bob.AccessHash},
+		},
+		Title: "MargeleT Test Group",
+	})
+	if err != nil {
+		t.Fatalf("createChat: %v", err)
+	}
+	chat := invObj.(*tl.MessagesInvitedUsers).Updates.(*tl.Updates).Chats[0].(*tl.Chat)
+	if _, err := cliA.Invoke(&tl.MessagesSendMessageRequest{
+		Peer:     &tl.InputPeerChat{ChatId: chat.Id},
+		Message:  "Welcome to group!",
+		RandomId: 10003,
+	}); err != nil {
+		t.Fatalf("send group message: %v", err)
+	}
+
+	grpHistObj, err := cliB.Invoke(&tl.MessagesGetHistoryRequest{
+		Peer:  &tl.InputPeerChat{ChatId: chat.Id},
+		Limit: 10,
+	})
+	if err != nil {
+		t.Fatalf("bob getHistory group: %v", err)
+	}
+	grpHist := grpHistObj.(*tl.MessagesMessages)
+	if len(grpHist.Messages) != 1 || grpHist.Messages[0].(*tl.Message).Message != "Welcome to group!" {
+		t.Fatalf("unexpected group history: %+v", grpHist.Messages)
+	}
+}

@@ -1,0 +1,148 @@
+package rpc
+
+import (
+	"context"
+	"time"
+
+	"github.com/hxc1818/margeleT_Server/pkg/mtproto/session"
+	"github.com/hxc1818/margeleT_Server/pkg/tl"
+)
+
+func (r *Router) registerHelp() {
+	r.register(&tl.HelpGetConfigRequest{}, r.helpGetConfig)
+	r.register(&tl.HelpGetNearestDcRequest{}, r.helpGetNearestDc)
+	r.register(&tl.HelpGetAppConfigRequest{}, r.helpGetAppConfig)
+	r.register(&tl.HelpGetCountriesListRequest{}, r.helpGetCountriesList)
+	r.register(&tl.HelpGetCdnConfigRequest{}, r.helpGetCdnConfig)
+	r.register(&tl.HelpGetTermsOfServiceUpdateRequest{}, r.helpGetTermsOfServiceUpdate)
+	r.register(&tl.HelpGetPeerColorsRequest{}, r.helpGetPeerColors)
+	r.register(&tl.HelpGetPeerProfileColorsRequest{}, r.helpGetPeerProfileColors)
+	r.register(&tl.HelpGetTimezonesListRequest{}, r.helpGetTimezonesList)
+	r.register(&tl.HelpGetPromoDataRequest{}, r.helpGetPromoData)
+	r.register(&tl.HelpGetInviteTextRequest{}, r.helpGetInviteText)
+	r.register(&tl.HelpGetSupportNameRequest{}, r.helpGetSupportName)
+	r.register(&tl.HelpGetAppUpdateRequest{}, r.helpGetAppUpdate)
+}
+
+func (r *Router) helpGetConfig(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	now := int32(time.Now().Unix())
+	return &tl.Config{
+		Date:                    now,
+		Expires:                 now + 86400,
+		TestMode:                tl.FromBool(r.cfg.TestMode),
+		ThisDc:                  r.cfg.DCID,
+		DcOptions: []tl.DcOptionClass{
+			&tl.DcOption{
+				Static:    true,
+				Id:        r.cfg.DCID,
+				IpAddress: r.cfg.AdvertiseHost,
+				Port:      r.cfg.AdvertisePort,
+			},
+		},
+		DcTxtDomainName:         "",
+		ChatSizeMax:             200,
+		MegagroupSizeMax:        200000,
+		ForwardedCountMax:       100,
+		OnlineUpdatePeriodMs:    210000,
+		OfflineBlurTimeoutMs:    5000,
+		OfflineIdleTimeoutMs:    30000,
+		OnlineCloudTimeoutMs:    300000,
+		NotifyCloudDelayMs:      30000,
+		NotifyDefaultDelayMs:    1500,
+		PushChatPeriodMs:        60000,
+		PushChatLimit:           2,
+		EditTimeLimit:           172800,
+		RevokeTimeLimit:         2147483647,
+		RevokePmTimeLimit:       2147483647,
+		RatingEDecay:            2419200,
+		StickersRecentLimit:     200,
+		ChannelsReadMediaPeriod: 604800,
+		CallReceiveTimeoutMs:    20000,
+		CallRingTimeoutMs:       90000,
+		CallConnectTimeoutMs:    30000,
+		CallPacketTimeoutMs:     10000,
+		MeUrlPrefix:             "https://t.me/",
+		CaptionLengthMax:        1024,
+		MessageLengthMax:        4096,
+		WebfileDcId:             r.cfg.DCID,
+	}, nil
+}
+
+func (r *Router) helpGetNearestDc(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	return &tl.NearestDc{
+		Country:   "US",
+		ThisDc:    r.cfg.DCID,
+		NearestDc: r.cfg.DCID,
+	}, nil
+}
+
+func (r *Router) helpGetAppConfig(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	return &tl.HelpAppConfig{
+		Hash: 1,
+		Config: &tl.JsonObject{
+			Value: []tl.JSONObjectValueClass{
+				&tl.JsonObjectValue{Key: "upload_max_fileparts_default", Value: &tl.JsonNumber{Value: 4000}},
+				&tl.JsonObjectValue{Key: "upload_max_fileparts_premium", Value: &tl.JsonNumber{Value: 8000}},
+				&tl.JsonObjectValue{Key: "qr_login_camera", Value: &tl.JsonBool{Value: tl.FromBool(true)}},
+			},
+		},
+	}, nil
+}
+
+func (r *Router) helpGetCountriesList(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	return &tl.HelpCountriesList{
+		Hash: 1,
+		Countries: []tl.HelpCountryClass{
+			&tl.HelpCountry{
+				Iso2:        "US",
+				DefaultName: "USA",
+				CountryCodes: []tl.HelpCountryCodeClass{
+					&tl.HelpCountryCode{CountryCode: "1", Patterns: tl.Ptr([]string{"XXX XXX XXXX"})},
+				},
+			},
+			&tl.HelpCountry{
+				Iso2:        "CN",
+				DefaultName: "China",
+				CountryCodes: []tl.HelpCountryCodeClass{
+					&tl.HelpCountryCode{CountryCode: "86", Patterns: tl.Ptr([]string{"XXX XXXX XXXX"})},
+				},
+			},
+		},
+	}, nil
+}
+
+func (r *Router) helpGetCdnConfig(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	return &tl.CdnConfig{PublicKeys: nil}, nil
+}
+
+func (r *Router) helpGetTermsOfServiceUpdate(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	return &tl.HelpTermsOfServiceUpdateEmpty{Expires: int32(time.Now().Unix()) + 86400}, nil
+}
+
+func (r *Router) helpGetPeerColors(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	return &tl.HelpPeerColors{Hash: 1, Colors: nil}, nil
+}
+
+func (r *Router) helpGetPeerProfileColors(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	return &tl.HelpPeerColors{Hash: 1, Colors: nil}, nil
+}
+
+func (r *Router) helpGetTimezonesList(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	return &tl.HelpTimezonesList{Hash: 1, Timezones: nil}, nil
+}
+
+func (r *Router) helpGetPromoData(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	return &tl.HelpPromoDataEmpty{Expires: int32(time.Now().Unix()) + 3600}, nil
+}
+
+func (r *Router) helpGetInviteText(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	return &tl.HelpInviteText{Message: "Join me on margeleT Server!"}, nil
+}
+
+func (r *Router) helpGetSupportName(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	return &tl.HelpSupportName{Name: "margeleT Support"}, nil
+}
+
+func (r *Router) helpGetAppUpdate(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	return &tl.HelpNoAppUpdate{}, nil
+}

@@ -1,0 +1,336 @@
+package rpc
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"fmt"
+	"math/big"
+	"strings"
+	"time"
+
+	"github.com/hxc1818/margeleT_Server/internal/store"
+	"github.com/hxc1818/margeleT_Server/pkg/mtproto/session"
+	"github.com/hxc1818/margeleT_Server/pkg/tl"
+)
+
+func (r *Router) registerAuth() {
+	r.register(&tl.AuthSendCodeRequest{}, r.authSendCode)
+	r.register(&tl.AuthResendCodeRequest{}, r.authResendCode)
+	r.register(&tl.AuthCancelCodeRequest{}, r.authCancelCode)
+	r.register(&tl.AuthSignUpRequest{}, r.authSignUp)
+	r.register(&tl.AuthSignInRequest{}, r.authSignIn)
+	r.register(&tl.AuthLogOutRequest{}, r.authLogOut)
+	r.register(&tl.AuthResetAuthorizationsRequest{}, r.authResetAuthorizations)
+	r.register(&tl.AuthExportLoginTokenRequest{}, r.authExportLoginToken)
+	r.register(&tl.AuthImportLoginTokenRequest{}, r.authImportLoginToken)
+	r.register(&tl.AuthAcceptLoginTokenRequest{}, r.authAcceptLoginToken)
+	r.register(&tl.AuthCheckPasswordRequest{}, r.authCheckPassword)
+	r.register(&tl.AuthBindTempAuthKeyRequest{}, r.authBindTempAuthKey)
+	r.register(&tl.AuthExportAuthorizationRequest{}, r.authExportAuthorization)
+	r.register(&tl.AuthImportAuthorizationRequest{}, r.authImportAuthorization)
+}
+
+func normalizePhone(p string) string {
+	var b strings.Builder
+	for _, ch := range p {
+		if ch >= '0' && ch <= '9' {
+			b.WriteRune(ch)
+		}
+	}
+	return b.String()
+}
+
+func randomDigits(n int) string {
+	var b strings.Builder
+	for i := 0; i < n; i++ {
+		v, _ := rand.Int(rand.Reader, big.NewInt(10))
+		b.WriteByte(byte('0' + v.Int64()))
+	}
+	return b.String()
+}
+
+func (r *Router) authSendCode(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	in := req.(*tl.AuthSendCodeRequest)
+	phone := normalizePhone(in.PhoneNumber)
+	if phone == "" {
+		return nil, &session.RPCError{Code: 400, Message: "PHONE_NUMBER_INVALID"}
+	}
+
+	code := randomDigits(5)
+	hash := randomHex(16)
+	exp := time.Now().UTC().Add(15 * time.Minute)
+	if err := r.store.SavePhoneCode(ctx, hash, phone, code, sc.AuthKeyID, exp); err != nil {
+		return nil, &session.RPCError{Code: 500, Message: "INTERNAL_ERROR"}
+	}
+
+	if err := r.codeSender.SendCode(ctx, phone, code, hash); err != nil {
+		r.logger.Printf("codeSender error: %v", err)
+	}
+
+	existing, _ := r.store.GetUserByPhone(ctx, phone)
+	var sentType tl.AuthSentCodeTypeClass = &tl.AuthSentCodeTypeSms{Length: 5}
+
+	// If the user already exists and has an active session, deliver via 777000 in-app notification too.
+	if existing != nil && r.bus != nil && r.bus.HasOnlineSession(existing.ID) {
+		msgText := fmt.Sprintf("Login code: %s. Do not give this code to anyone, even if they say they are from Telegram!", code)
+		_, recRes, err := r.store.SendDirectMessage(ctx, 777000, existing.ID, time.Now().UnixNano(), msgText, "", nil, nil, 0,
+			func(ownerID int64, msg store.MessageRow, pts int32) ([]byte, error) {
+				if ownerID != existing.ID {
+					return nil, nil
+				}
+				return tl.Marshal(&tl.UpdateNewMessage{
+					Message:  r.messageRowToTL(msg),
+					Pts:      pts,
+					PtsCount: 1,
+				})
+			})
+		if err == nil && recRes != nil {
+			sysUser, _ := r.store.GetUserByID(ctx, 777000)
+			r.bus.PublishToUser(existing.ID, 0, &tl.Updates{
+				Updates: []tl.UpdateClass{
+					&tl.UpdateNewMessage{
+						Message:  r.messageRowToTL(recRes.Msg),
+						Pts:      recRes.PTS,
+						PtsCount: 1,
+					},
+				},
+				Users: []tl.UserClass{r.userToTL(ctx, sysUser, existing.ID)},
+				Date:  int32(time.Now().Unix()),
+			})
+			sentType = &tl.AuthSentCodeTypeApp{Length: 5}
+		}
+	}
+
+	return &tl.AuthSentCode{
+		Type:          sentType,
+		PhoneCodeHash: hash,
+		NextType:      &tl.AuthCodeTypeSms{},
+		Timeout:       tl.Ptr(int32(60)),
+	}, nil
+}
+
+func (r *Router) authResendCode(ctx context.Context, _ *session.SessionContext, req tl.Function) (tl.Object, error) {
+	in := req.(*tl.AuthResendCodeRequest)
+	row, err := r.store.GetPhoneCode(ctx, in.PhoneCodeHash)
+	if err != nil || row == nil || row.Consumed {
+		return nil, &session.RPCError{Code: 400, Message: "PHONE_CODE_EXPIRED"}
+	}
+	_ = r.codeSender.SendCode(ctx, row.Phone, row.Code, row.Hash)
+	return &tl.AuthSentCode{
+		Type:          &tl.AuthSentCodeTypeSms{Length: int32(len(row.Code))},
+		PhoneCodeHash: row.Hash,
+		Timeout:       tl.Ptr(int32(60)),
+	}, nil
+}
+
+func (r *Router) authCancelCode(ctx context.Context, _ *session.SessionContext, req tl.Function) (tl.Object, error) {
+	in := req.(*tl.AuthCancelCodeRequest)
+	_ = r.store.ConsumePhoneCode(ctx, in.PhoneCodeHash)
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) authSignUp(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	in := req.(*tl.AuthSignUpRequest)
+	phone := normalizePhone(in.PhoneNumber)
+	if phone == "" {
+		return nil, &session.RPCError{Code: 400, Message: "PHONE_NUMBER_INVALID"}
+	}
+	codeRow, err := r.store.GetPhoneCode(ctx, in.PhoneCodeHash)
+	if err != nil || codeRow == nil || codeRow.Consumed || codeRow.Phone != phone {
+		return nil, &session.RPCError{Code: 400, Message: "PHONE_CODE_INVALID"}
+	}
+	if time.Now().After(codeRow.ExpiresAt) {
+		return nil, &session.RPCError{Code: 400, Message: "PHONE_CODE_EXPIRED"}
+	}
+	existing, err := r.store.GetUserByPhone(ctx, phone)
+	if err != nil {
+		return nil, &session.RPCError{Code: 500, Message: "INTERNAL_ERROR"}
+	}
+	if existing != nil {
+		return nil, &session.RPCError{Code: 400, Message: "PHONE_NUMBER_OCCUPIED"}
+	}
+	firstName := strings.TrimSpace(in.FirstName)
+	if firstName == "" {
+		firstName = "User"
+	}
+	u, err := r.store.CreateUser(ctx, phone, firstName, strings.TrimSpace(in.LastName))
+	if err != nil {
+		return nil, &session.RPCError{Code: 500, Message: "USER_CREATE_FAILED"}
+	}
+	_ = r.store.ConsumePhoneCode(ctx, in.PhoneCodeHash)
+	if err := r.store.BindAuthKeyUser(ctx, sc.AuthKeyID, u.ID); err != nil {
+		return nil, &session.RPCError{Code: 500, Message: "BIND_AUTH_FAILED"}
+	}
+	if sc.SetUserID != nil {
+		sc.SetUserID(u.ID)
+	}
+	return &tl.AuthAuthorization{
+		User: r.userToTL(ctx, u, u.ID),
+	}, nil
+}
+
+func (r *Router) authSignIn(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	in := req.(*tl.AuthSignInRequest)
+	phone := normalizePhone(in.PhoneNumber)
+	if phone == "" {
+		return nil, &session.RPCError{Code: 400, Message: "PHONE_NUMBER_INVALID"}
+	}
+	codeRow, err := r.store.GetPhoneCode(ctx, in.PhoneCodeHash)
+	if err != nil || codeRow == nil || codeRow.Consumed || codeRow.Phone != phone {
+		return nil, &session.RPCError{Code: 400, Message: "PHONE_CODE_INVALID"}
+	}
+	if time.Now().After(codeRow.ExpiresAt) {
+		return nil, &session.RPCError{Code: 400, Message: "PHONE_CODE_EXPIRED"}
+	}
+	if in.PhoneCode == nil || subtle.ConstantTimeCompare([]byte(strings.TrimSpace(*in.PhoneCode)), []byte(codeRow.Code)) != 1 {
+		return nil, &session.RPCError{Code: 400, Message: "PHONE_CODE_INVALID"}
+	}
+
+	u, err := r.store.GetUserByPhone(ctx, phone)
+	if err != nil {
+		return nil, &session.RPCError{Code: 500, Message: "INTERNAL_ERROR"}
+	}
+	if u == nil {
+		// Per MTProto spec, do not consume phone_code_hash yet so client can immediately call auth.signUp.
+		return nil, &session.RPCError{Code: 400, Message: "PHONE_NUMBER_UNOCCUPIED"}
+	}
+	_ = r.store.ConsumePhoneCode(ctx, in.PhoneCodeHash)
+
+	if err := r.store.BindAuthKeyUser(ctx, sc.AuthKeyID, u.ID); err != nil {
+		return nil, &session.RPCError{Code: 500, Message: "BIND_AUTH_FAILED"}
+	}
+	if sc.SetUserID != nil {
+		sc.SetUserID(u.ID)
+	}
+	return &tl.AuthAuthorization{
+		User: r.userToTL(ctx, u, u.ID),
+	}, nil
+}
+
+func (r *Router) authLogOut(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	if sc.AuthKeyID != 0 {
+		_ = r.store.UnbindAuthKey(ctx, sc.AuthKeyID)
+	}
+	if sc.SetUserID != nil {
+		sc.SetUserID(0)
+	}
+	return &tl.AuthLoggedOut{}, nil
+}
+
+func (r *Router) authResetAuthorizations(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	_, _ = r.store.ResetOtherAuthorizations(ctx, uid, sc.AuthKeyID)
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) authExportLoginToken(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	tok := make([]byte, 32)
+	_, _ = rand.Read(tok)
+	exp := time.Now().UTC().Add(2 * time.Minute)
+	if err := r.store.SaveLoginToken(ctx, tok, sc.AuthKeyID, exp); err != nil {
+		return nil, &session.RPCError{Code: 500, Message: "INTERNAL_ERROR"}
+	}
+	return &tl.AuthLoginToken{
+		Expires: int32(exp.Unix()),
+		Token:   tok,
+	}, nil
+}
+
+func (r *Router) authAcceptLoginToken(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.AuthAcceptLoginTokenRequest)
+	targetAuthKeyID, err := r.store.AcceptLoginToken(ctx, in.Token, uid)
+	if err != nil || targetAuthKeyID == 0 {
+		return nil, &session.RPCError{Code: 400, Message: "AUTH_TOKEN_INVALID"}
+	}
+	_ = r.store.BindAuthKeyUser(ctx, targetAuthKeyID, uid)
+	return &tl.Authorization{
+		Current:     false,
+		OfficialApp: true,
+		Hash:        targetAuthKeyID,
+		DeviceModel: "QR Login",
+	}, nil
+}
+
+func (r *Router) authImportLoginToken(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	in := req.(*tl.AuthImportLoginTokenRequest)
+	accepted, uid, exp, err := r.store.CheckLoginToken(ctx, in.Token)
+	if err != nil || uid == 0 || !accepted || time.Now().After(exp) {
+		return nil, &session.RPCError{Code: 400, Message: "AUTH_TOKEN_INVALID"}
+	}
+	u, err := r.store.GetUserByID(ctx, uid)
+	if err != nil || u == nil {
+		return nil, &session.RPCError{Code: 400, Message: "USER_INVALID"}
+	}
+	_ = r.store.BindAuthKeyUser(ctx, sc.AuthKeyID, uid)
+	if sc.SetUserID != nil {
+		sc.SetUserID(uid)
+	}
+	return &tl.AuthLoginTokenSuccess{
+		Authorization: &tl.AuthAuthorization{
+			User: r.userToTL(ctx, u, u.ID),
+		},
+	}, nil
+}
+
+func (r *Router) authCheckPassword(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	u, err := r.store.GetUserByID(ctx, uid)
+	if err != nil || u == nil {
+		return nil, &session.RPCError{Code: 400, Message: "USER_INVALID"}
+	}
+	_ = req
+	return &tl.AuthAuthorization{
+		User: r.userToTL(ctx, u, u.ID),
+	}, nil
+}
+
+func (r *Router) authBindTempAuthKey(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	in := req.(*tl.AuthBindTempAuthKeyRequest)
+	uid, err := r.store.BindTempAuthKey(ctx, sc.AuthKeyID, in.PermAuthKeyId)
+	if err != nil {
+		return nil, &session.RPCError{Code: 400, Message: "AUTH_KEY_INVALID"}
+	}
+	if uid != 0 && sc.SetUserID != nil {
+		sc.SetUserID(uid)
+	}
+	return tl.FromBool(true), nil
+}
+
+func (r *Router) authExportAuthorization(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%d", uid, sc.AuthKeyID)))
+	return &tl.AuthExportedAuthorization{
+		Id:    uid,
+		Bytes: sum[:],
+	}, nil
+}
+
+func (r *Router) authImportAuthorization(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	in := req.(*tl.AuthImportAuthorizationRequest)
+	u, err := r.store.GetUserByID(ctx, in.Id)
+	if err != nil || u == nil {
+		return nil, &session.RPCError{Code: 400, Message: "AUTH_BYTES_INVALID"}
+	}
+	_ = r.store.BindAuthKeyUser(ctx, sc.AuthKeyID, u.ID)
+	if sc.SetUserID != nil {
+		sc.SetUserID(u.ID)
+	}
+	return &tl.AuthAuthorization{
+		User: r.userToTL(ctx, u, u.ID),
+	}, nil
+}
