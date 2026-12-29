@@ -88,7 +88,7 @@ def find_node(nodes, *needles):
 def log_nodes(tag, nodes):
     print(f"=== {tag} ({len(nodes)} nodes) ===")
     for n in nodes:
-        if n["text"] or n["desc"] or "EditText" in n["cls"]:
+        if n["text"] or n["desc"] or "EditText" in n["cls"] or "Button" in n["cls"]:
             print(f"  [{n['cls']}] text={n['text']!r} desc={n['desc']!r} @({n['cx']},{n['cy']})")
 
 def check_alive(tag):
@@ -96,79 +96,86 @@ def check_alive(tag):
     print(f"[{tag}] pid={pid!r}")
     return bool(pid)
 
-# Step 1: open MargeleT Server switcher from Login/Intro
+def clear_and_type(node, text):
+    tap(node["cx"], node["cy"])
+    time.sleep(0.5)
+    adb("shell", "input", "keyevent", "KEYCODE_MOVE_END")
+    for _ in range(max(len(node["text"]) + 5, 10)):
+        adb("shell", "input", "keyevent", "KEYCODE_DEL")
+    adb("shell", "input", "text", text)
+    time.sleep(0.5)
+
+# 1. Open MargeleT Server switcher
 for step in range(1, 6):
-    check_alive(f"step{step}")
-    xml = dump_ui(f"step{step}")
-    nodes = parse_nodes(xml)
+    check_alive(f"open_step{step}")
+    nodes = parse_nodes(dump_ui(f"step{step}"))
     snap(f"step{step}")
     log_nodes(f"step{step}", nodes)
-    srv = find_node(nodes, "MargeleT Server", "MargeleT")
+    srv = find_node(nodes, "MargeleT Server")
     if srv:
-        print("Tapping MargeleT Server button:", srv)
         tap(srv["cx"], srv["cy"])
-        time.sleep(3)
+        time.sleep(2)
         break
     btn = find_node(nodes, "Start Messaging")
     if btn:
-        print("Tapping Start Messaging:", btn)
         tap(btn["cx"], btn["cy"])
-        time.sleep(4)
+        time.sleep(3)
         continue
-    time.sleep(3)
+    time.sleep(2)
 
-# Step 2: enter http://10.0.2.2:8080/servers.json if dialog appears
-xml = dump_ui("server_dialog")
-nodes = parse_nodes(xml)
+# 2. Configure bootstrap URL and tap REFRESH
+nodes = parse_nodes(dump_ui("server_dialog"))
 snap("server_dialog")
 log_nodes("server_dialog", nodes)
 edits = [n for n in nodes if "EditText" in n["cls"]]
 if edits:
-    e = edits[0]
-    tap(e["cx"], e["cy"])
+    clear_and_type(edits[0], "http://10.0.2.2:8080/servers.json")
+    adb("shell", "input", "keyevent", "KEYCODE_BACK")
     time.sleep(1)
-    adb("shell", "input", "keyevent", "KEYCODE_MOVE_END")
-    for _ in range(60):
-        adb("shell", "input", "keyevent", "KEYCODE_DEL")
-    adb("shell", "input", "text", "http://10.0.2.2:8080/servers.json")
-    time.sleep(1)
-    ok = find_node(nodes, "Apply", "Fetch", "Connect", "Save", "OK")
-    if ok:
-        tap(ok["cx"], ok["cy"])
+nodes = parse_nodes(dump_ui("server_dialog_after_url"))
+refresh = find_node(nodes, "REFRESH")
+if refresh:
+    tap(refresh["cx"], refresh["cy"])
     time.sleep(5)
-    xml2 = dump_ui("after_server_apply")
-    nodes2 = parse_nodes(xml2)
-    snap("after_server_apply")
-    log_nodes("after_server_apply", nodes2)
 
-# Step 3: tap Start Messaging if returned to intro
-xml = dump_ui("pre_login")
-nodes = parse_nodes(xml)
-snap("pre_login")
-log_nodes("pre_login", nodes)
-btn = find_node(nodes, "Start Messaging")
-if btn:
-    tap(btn["cx"], btn["cy"])
-    time.sleep(4)
+nodes = parse_nodes(dump_ui("after_refresh"))
+snap("after_refresh")
+log_nodes("after_refresh", nodes)
+# Tap discovered server item if listed
+picked = None
+for n in nodes:
+    if n["cls"] == "android.widget.TextView" and ("10.0.2.2" in n["text"] or "local server" in n["text"].lower() or "dc 2" in n["text"].lower()):
+        picked = n
+        break
+if picked:
+    print("Selecting discovered server:", picked)
+    tap(picked["cx"], picked["cy"])
+    time.sleep(3)
+else:
+    close = find_node(nodes, "CLOSE")
+    if close:
+        tap(close["cx"], close["cy"])
+        time.sleep(2)
 
-# Step 4: enter phone number (+1 5550001234)
-xml = dump_ui("phone_screen")
-nodes = parse_nodes(xml)
+# 3. Ensure we are on phone screen & enter +1 5550001234
+nodes = parse_nodes(dump_ui("phone_screen"))
 snap("phone_screen")
 log_nodes("phone_screen", nodes)
+if find_node(nodes, "CLOSE") and find_node(nodes, "REFRESH"):
+    tap(find_node(nodes, "CLOSE")["cx"], find_node(nodes, "CLOSE")["cy"])
+    time.sleep(2)
+    nodes = parse_nodes(dump_ui("phone_screen2"))
+    snap("phone_screen2")
+    log_nodes("phone_screen2", nodes)
+
 edits = [n for n in nodes if "EditText" in n["cls"]]
 if len(edits) >= 2:
-    tap(edits[0]["cx"], edits[0]["cy"])
-    adb("shell", "input", "keyevent", "KEYCODE_DEL")
-    adb("shell", "input", "keyevent", "KEYCODE_DEL")
-    adb("shell", "input", "text", "1")
-    time.sleep(0.5)
-    tap(edits[1]["cx"], edits[1]["cy"])
-    adb("shell", "input", "text", "5550001234")
+    clear_and_type(edits[0], "1")
+    clear_and_type(edits[1], "5550001234")
 elif len(edits) == 1:
-    tap(edits[0]["cx"], edits[0]["cy"])
-    adb("shell", "input", "text", "15550001234")
-time.sleep(1)
+    clear_and_type(edits[0], "15550001234")
+
+nodes = parse_nodes(dump_ui("phone_filled"))
 nxt = find_node(nodes, "Done", "Next", "Continue")
 if nxt:
     tap(nxt["cx"], nxt["cy"])
@@ -176,54 +183,62 @@ else:
     adb("shell", "input", "keyevent", "KEYCODE_ENTER")
 time.sleep(4)
 
-# Step 5: confirm phone dialog ("Yes")
-xml = dump_ui("confirm_phone")
-nodes = parse_nodes(xml)
+# 4. Confirm phone dialog ("Yes")
+nodes = parse_nodes(dump_ui("confirm_phone"))
 snap("confirm_phone")
 log_nodes("confirm_phone", nodes)
 yes = find_node(nodes, "Yes", "OK", "Continue")
 if yes:
     tap(yes["cx"], yes["cy"])
-    time.sleep(5)
+    time.sleep(6)
 
-# Step 6: read OTP from server log and submit
+# 5. Read OTP from server log and submit
 srv_log = open("/tmp/smoke/server.log", "r", encoding="utf-8", errors="replace").read()
-m = re.findall(r"code=(\d{5})", srv_log)
-print("Found OTP codes in server.log:", m)
-xml = dump_ui("otp_screen")
-nodes = parse_nodes(xml)
+codes = re.findall(r"code=(\d{5})", srv_log)
+print("Found OTP codes in server.log:", codes)
+nodes = parse_nodes(dump_ui("otp_screen"))
 snap("otp_screen")
 log_nodes("otp_screen", nodes)
-if m:
-    otp = m[-1]
+if codes:
+    otp = codes[-1]
     edits = [n for n in nodes if "EditText" in n["cls"]]
     if edits:
         tap(edits[0]["cx"], edits[0]["cy"])
+        time.sleep(0.5)
     adb("shell", "input", "text", otp)
-    time.sleep(5)
+    time.sleep(6)
 
-# Step 7: sign up screen if shown
-xml = dump_ui("post_otp")
-nodes = parse_nodes(xml)
+# 6. Sign up screen if shown
+check_alive("post_otp")
+nodes = parse_nodes(dump_ui("post_otp"))
 snap("post_otp")
 log_nodes("post_otp", nodes)
 edits = [n for n in nodes if "EditText" in n["cls"]]
 if edits:
-    tap(edits[0]["cx"], edits[0]["cy"])
-    adb("shell", "input", "text", "Smoke")
+    clear_and_type(edits[0], "Smoke")
     if len(edits) >= 2:
-        tap(edits[1]["cx"], edits[1]["cy"])
-        adb("shell", "input", "text", "Tester")
+        clear_and_type(edits[1], "Tester")
+    nodes = parse_nodes(dump_ui("signup_filled"))
     nxt = find_node(nodes, "Done", "Next", "Continue", "Sign Up")
     if nxt:
         tap(nxt["cx"], nxt["cy"])
     else:
         adb("shell", "input", "keyevent", "KEYCODE_ENTER")
-    time.sleep(8)
+    time.sleep(10)
 
-check_alive("after_login")
-snap("main_screen")
-dump_ui("main_screen")
+check_alive("main_screen_first")
+snap("main_screen_first")
+dump_ui("main_screen_first")
+
+# 7. Force-stop and relaunch to catch relaunch crashes
+print("=== Force-stopping and relaunching ===")
+adb("shell", "am", "force-stop", "org.telegram.messenger.beta")
+time.sleep(2)
+adb("shell", "monkey", "-p", "org.telegram.messenger.beta", "-c", "android.intent.category.LAUNCHER", "1")
+time.sleep(10)
+check_alive("after_relaunch")
+snap("after_relaunch")
+dump_ui("after_relaunch")
 PY
 
 adb logcat -d -b crash > /tmp/smoke/logcat_crash.txt || true
@@ -233,6 +248,6 @@ adb logcat -d -s AndroidRuntime:E libc:F DEBUG:F > /tmp/smoke/logcat_errors.txt 
 echo "=== CRASH BUFFER ==="
 cat /tmp/smoke/logcat_crash.txt || true
 echo "=== ERRORS ==="
-tail -n 120 /tmp/smoke/logcat_errors.txt || true
+tail -n 160 /tmp/smoke/logcat_errors.txt || true
 echo "=== SERVER LOG TAIL ==="
-tail -n 120 /tmp/smoke/server.log || true
+tail -n 160 /tmp/smoke/server.log || true
