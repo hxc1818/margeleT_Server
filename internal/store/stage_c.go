@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -347,8 +349,36 @@ type WalletTxRow struct {
 	Date       time.Time
 }
 
+func crc16CCITT(data []byte) uint16 {
+	var crc uint16
+	for _, b := range data {
+		crc ^= uint16(b) << 8
+		for i := 0; i < 8; i++ {
+			if (crc & 0x8000) != 0 {
+				crc = (crc << 1) ^ 0x1021
+			} else {
+				crc <<= 1
+			}
+		}
+	}
+	return crc
+}
+
+// FormatTONAddress returns a valid 48-character base64url non-bounceable TON address
+// (tag 0x51, workchain 0x00, deterministic 32-byte hash, CRC16-CCITT checksum).
+func FormatTONAddress(userID int64) string {
+	var raw [36]byte
+	raw[0] = 0x51 // non-bounceable user-friendly flag ("UQ...")
+	raw[1] = 0x00 // workchain 0
+	h := sha256.Sum256([]byte(fmt.Sprintf("margelet-wallet:%d", userID)))
+	copy(raw[2:34], h[:])
+	crc := crc16CCITT(raw[:34])
+	binary.BigEndian.PutUint16(raw[34:36], crc)
+	return base64.RawURLEncoding.EncodeToString(raw[:])
+}
+
 func (s *Store) EnsureWallet(ctx context.Context, userID int64) (*WalletRow, error) {
-	addr := fmt.Sprintf("UQ%016x%016x", userID, userID^0x4d415247)
+	addr := FormatTONAddress(userID)
 	pub := make([]byte, 32)
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO wallets (user_id, address, public_key) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
@@ -360,6 +390,11 @@ func (s *Store) EnsureWallet(ctx context.Context, userID int64) (*WalletRow, err
 	err = s.pool.QueryRow(ctx, `
 		SELECT user_id, address, public_key, balance_nano, backup_enabled FROM wallets WHERE user_id = $1
 	`, userID).Scan(&w.UserID, &w.Address, &w.PublicKey, &w.BalanceNano, &w.BackupEnabled)
+	if err == nil && len(w.Address) != 48 {
+		// Auto-upgrade legacy non-CRC16 addresses so WalletEngine2 accepts them.
+		_, _ = s.pool.Exec(ctx, `UPDATE wallets SET address = $2 WHERE user_id = $1`, userID, addr)
+		w.Address = addr
+	}
 	return &w, err
 }
 

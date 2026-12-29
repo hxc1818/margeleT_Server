@@ -38,19 +38,21 @@ func (r *Router) registerHelp() {
 
 func (r *Router) helpGetConfig(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
 	now := int32(time.Now().Unix())
+	dcOptions := make([]tl.DcOptionClass, 0, 5)
+	for dc := int32(1); dc <= 5; dc++ {
+		dcOptions = append(dcOptions, &tl.DcOption{
+			Static:    true,
+			Id:        dc,
+			IpAddress: r.cfg.AdvertiseHost,
+			Port:      r.cfg.AdvertisePort,
+		})
+	}
 	return &tl.Config{
 		Date:                    now,
-		Expires:                 now + 86400,
+		Expires:                 now + 3600,
 		TestMode:                tl.FromBool(r.cfg.TestMode),
 		ThisDc:                  r.cfg.DCID,
-		DcOptions: []tl.DcOptionClass{
-			&tl.DcOption{
-				Static:    true,
-				Id:        r.cfg.DCID,
-				IpAddress: r.cfg.AdvertiseHost,
-				Port:      r.cfg.AdvertisePort,
-			},
-		},
+		DcOptions:               dcOptions,
 		DcTxtDomainName:         "",
 		ChatSizeMax:             200,
 		MegagroupSizeMax:        200000,
@@ -131,18 +133,45 @@ func (r *Router) helpGetTermsOfServiceUpdate(_ context.Context, _ *session.Sessi
 	return &tl.HelpTermsOfServiceUpdateEmpty{Expires: int32(time.Now().Unix()) + 86400}, nil
 }
 
+func defaultPeerColors() []tl.HelpPeerColorOptionClass {
+	palette := [][2]int32{
+		{0xCC5049, 0xFF6B6B},
+		{0xD67722, 0xFF9F43},
+		{0x955CDB, 0xB88BFF},
+		{0x40A920, 0x6BD94E},
+		{0x309EBA, 0x5CC8E6},
+		{0x368AD1, 0x5CAEF0},
+		{0xC7508B, 0xF07BB4},
+		{0xCC5049, 0xFF6B6B},
+	}
+	out := make([]tl.HelpPeerColorOptionClass, 0, len(palette))
+	for i, c := range palette {
+		opt := &tl.HelpPeerColorOption{
+			ColorId:    int32(i),
+			Colors:     &tl.HelpPeerColorSet{Colors: []int32{c[0]}},
+			DarkColors: &tl.HelpPeerColorSet{Colors: []int32{c[1]}},
+		}
+		if i >= 7 {
+			opt.ChannelMinLevel = tl.Ptr(int32(1))
+			opt.GroupMinLevel = tl.Ptr(int32(1))
+		}
+		out = append(out, opt)
+	}
+	return out
+}
+
 func (r *Router) helpGetPeerColors(_ context.Context, _ *session.SessionContext, req tl.Function) (tl.Object, error) {
 	if in, ok := req.(*tl.HelpGetPeerColorsRequest); ok && in.Hash == 1 {
 		return &tl.HelpPeerColorsNotModified{}, nil
 	}
-	return &tl.HelpPeerColors{Hash: 1, Colors: nil}, nil
+	return &tl.HelpPeerColors{Hash: 1, Colors: defaultPeerColors()}, nil
 }
 
 func (r *Router) helpGetPeerProfileColors(_ context.Context, _ *session.SessionContext, req tl.Function) (tl.Object, error) {
 	if in, ok := req.(*tl.HelpGetPeerProfileColorsRequest); ok && in.Hash == 1 {
 		return &tl.HelpPeerColorsNotModified{}, nil
 	}
-	return &tl.HelpPeerColors{Hash: 1, Colors: nil}, nil
+	return &tl.HelpPeerColors{Hash: 1, Colors: defaultPeerColors()}, nil
 }
 
 func (r *Router) helpGetTimezonesList(_ context.Context, _ *session.SessionContext, req tl.Function) (tl.Object, error) {

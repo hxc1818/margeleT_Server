@@ -239,7 +239,12 @@ func (r *Router) paymentsGetPremiumGiftCodeOptions(_ context.Context, sc *sessio
 	}
 	return &tl.VectorObject[tl.PremiumGiftCodeOptionClass]{
 		Items: []tl.PremiumGiftCodeOptionClass{
-			&tl.PremiumGiftCodeOption{Users: 1, Months: 3, Currency: "XTR", Amount: 500},
+			&tl.PremiumGiftCodeOption{Users: 1, Months: 12, Currency: "USD", Amount: 2999},
+			&tl.PremiumGiftCodeOption{Users: 1, Months: 6, Currency: "USD", Amount: 1699},
+			&tl.PremiumGiftCodeOption{Users: 1, Months: 3, Currency: "USD", Amount: 1199},
+			&tl.PremiumGiftCodeOption{Users: 1, Months: 12, Currency: "XTR", Amount: 2500},
+			&tl.PremiumGiftCodeOption{Users: 1, Months: 6, Currency: "XTR", Amount: 1500},
+			&tl.PremiumGiftCodeOption{Users: 1, Months: 3, Currency: "XTR", Amount: 1000},
 		},
 	}, nil
 }
