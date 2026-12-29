@@ -563,6 +563,20 @@ func TestMTProtoEndToEnd(t *testing.T) {
 	default:
 		t.Fatalf("unexpected legacy updates.getDifference response type: %T", legacyDiffObj)
 	}
+	stickerSetObj, err := cliA.Invoke(&tl.MessagesGetStickerSetRequest{
+		Stickerset: &tl.InputStickerSetShortName{ShortName: "GiftsPremium"},
+		Hash:       0,
+	})
+	if err != nil {
+		t.Fatalf("messages.getStickerSet: %v", err)
+	}
+	stickerSet, ok := stickerSetObj.(*tl.MessagesStickerSet)
+	if !ok || stickerSet.Set == nil {
+		t.Fatalf("expected *tl.MessagesStickerSet with non-nil Set, got %T (%+v)", stickerSetObj, stickerSetObj)
+	}
+	if set, ok := stickerSet.Set.(*tl.StickerSet); !ok || set.ShortName != "GiftsPremium" {
+		t.Fatalf("expected StickerSet(GiftsPremium), got %T (%+v)", stickerSet.Set, stickerSet.Set)
+	}
 
 	// Resolve Bob's username from Alice
 	resObj, err := cliA.Invoke(&tl.ContactsResolveUsernameRequest{Username: "bob"})

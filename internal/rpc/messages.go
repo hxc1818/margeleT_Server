@@ -63,8 +63,33 @@ func (r *Router) registerMessages() {
 	r.register(&tl.MessagesGetRecentStickersRequest{}, func(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
 		return &tl.MessagesRecentStickers{Hash: 1}, nil
 	})
-	r.register(&tl.MessagesGetStickerSetRequest{}, func(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
-		return &tl.MessagesStickerSetNotModified{}, nil
+	r.register(&tl.MessagesGetStickerSetRequest{}, func(_ context.Context, _ *session.SessionContext, req tl.Function) (tl.Object, error) {
+		in := req.(*tl.MessagesGetStickerSetRequest)
+		set := &tl.StickerSet{
+			Id:        1,
+			Title:     "Stickers",
+			ShortName: "stickers",
+			Count:     0,
+			Hash:      1,
+		}
+		switch s := in.Stickerset.(type) {
+		case *tl.InputStickerSetID:
+			set.Id = s.Id
+			set.AccessHash = s.AccessHash
+		case *tl.InputStickerSetShortName:
+			if s.ShortName != "" {
+				set.ShortName = s.ShortName
+				set.Title = s.ShortName
+			}
+		case *tl.InputStickerSetEmpty:
+			return nil, &session.RPCError{Code: 400, Message: "STICKERSET_INVALID"}
+		}
+		return &tl.MessagesStickerSet{
+			Set:       set,
+			Packs:     nil,
+			Keywords:  nil,
+			Documents: nil,
+		}, nil
 	})
 	r.register(&tl.MessagesGetSavedGifsRequest{}, func(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
 		return &tl.MessagesSavedGifs{Hash: 1}, nil
