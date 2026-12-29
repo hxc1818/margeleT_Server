@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/hxc1818/margeleT_Server/pkg/mtproto/session"
@@ -379,11 +382,109 @@ func (r *Router) walletUnstake(ctx context.Context, sc *session.SessionContext, 
 	return &tl.WalletStakingPrepared{Destination: dest, Value: amt, Body: []byte{}}, nil
 }
 
-func (r *Router) toncenterPerformApiRequest(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	b, _ := json.Marshal(map[string]any{"ok": true, "result": map[string]any{}})
+	in := req.(*tl.ToncenterPerformApiRequestRequest)
+	ep := strings.ToLower(strings.TrimSpace(in.Endpoint))
+	w, _ := r.store.EnsureWallet(ctx, uid)
+	addr := ""
+	bal := int64(0)
+	if w != nil {
+		addr = w.Address
+		bal = w.BalanceNano
+	}
+	balStr := strconv.FormatInt(bal, 10)
+	now := time.Now().Unix()
+
+	var resp any
+	switch {
+	case strings.Contains(ep, "walletstates"):
+		resp = map[string]any{
+			"wallets": []map[string]any{{
+				"address":           addr,
+				"balance":           balStr,
+				"status":            "active",
+				"wallet_type":       "wallet v4 r2",
+				"seqno":             1,
+				"wallet_id":         698983191,
+				"last_transaction_lt": strconv.FormatInt(now, 10),
+			}},
+		}
+	case strings.Contains(ep, "accountstates"):
+		resp = map[string]any{
+			"accounts": []map[string]any{{
+				"address":             addr,
+				"account_state_hash":  "0000000000000000000000000000000000000000000000000000000000000000",
+				"balance":             balStr,
+				"status":              "active",
+				"last_transaction_lt": strconv.FormatInt(now, 10),
+			}},
+		}
+	case strings.Contains(ep, "walletinformation"):
+		resp = map[string]any{
+			"ok": true,
+			"result": map[string]any{
+				"wallet":              true,
+				"balance":             balStr,
+				"account_state":       "active",
+				"wallet_type":         "wallet v4 r2",
+				"seqno":               1,
+				"wallet_id":           698983191,
+				"last_transaction_id": map[string]any{"lt": strconv.FormatInt(now, 10), "hash": "0000000000000000000000000000000000000000000000000000000000000000"},
+			},
+		}
+	case strings.Contains(ep, "transactions"):
+		rows, _ := r.store.ListWalletTransactions(ctx, uid, 50)
+		txs := make([]map[string]any, 0, len(rows))
+		for _, row := range rows {
+			txs = append(txs, map[string]any{
+				"account":    addr,
+				"hash":       fmt.Sprintf("%064x", row.ID),
+				"lt":         strconv.FormatInt(row.Date.Unix(), 10),
+				"now":        row.Date.Unix(),
+				"total_fees": "5000000",
+				"in_msg": map[string]any{
+					"value":       strconv.FormatInt(row.AmountNano, 10),
+					"source":      addr,
+					"destination": addr,
+				},
+				"out_msgs": []any{},
+			})
+		}
+		resp = map[string]any{"transactions": txs, "address_book": map[string]any{}}
+	case strings.Contains(ep, "estimatefee"):
+		resp = map[string]any{
+			"source_fees": map[string]any{
+				"in_fwd_fee":  100000,
+				"storage_fee": 1000,
+				"gas_fee":     500000,
+				"fwd_fee":     200000,
+			},
+		}
+	case strings.Contains(ep, "nft/items"):
+		resp = map[string]any{"nft_items": []any{}, "address_book": map[string]any{}}
+	case strings.Contains(ep, "jetton/wallets"):
+		resp = map[string]any{"jetton_wallets": []any{}, "address_book": map[string]any{}}
+	case strings.Contains(ep, "events"):
+		resp = map[string]any{"events": []any{}, "address_book": map[string]any{}}
+	case strings.Contains(ep, "traces"):
+		resp = map[string]any{"traces": []any{}, "address_book": map[string]any{}}
+	case strings.Contains(ep, "masterchaininfo"):
+		resp = map[string]any{"last": map[string]any{"seqno": now}}
+	case strings.Contains(ep, "message"):
+		resp = map[string]any{"message_hash": randomHex(32), "message_hash_norm": randomHex(32)}
+	default:
+		resp = map[string]any{
+			"ok":      true,
+			"result":  map[string]any{"balance": balStr, "address": addr, "status": "active"},
+			"balance": balStr,
+			"address": addr,
+		}
+	}
+	b, _ := json.Marshal(resp)
 	return &tl.ToncenterApiResponse{Response: &tl.DataJSON{Data: string(b)}}, nil
 }
 
@@ -391,8 +492,17 @@ func (r *Router) toncenterGetStreamingUrl(_ context.Context, sc *session.Session
 	if _, err := requireAuth(sc); err != nil {
 		return nil, err
 	}
+	host := r.cfg.AdvertiseHost
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	addr := r.cfg.BootstrapAddr
+	port := "8080"
+	if idx := strings.LastIndex(addr, ":"); idx >= 0 && idx+1 < len(addr) {
+		port = addr[idx+1:]
+	}
 	return &tl.ToncenterStreamingUrl{
-		Url:     "ws://127.0.0.1:8080/toncenter/ws",
+		Url:     fmt.Sprintf("ws://%s:%s/toncenter/ws", host, port),
 		Expires: int32(time.Now().Unix()) + 3600,
 	}, nil
 }

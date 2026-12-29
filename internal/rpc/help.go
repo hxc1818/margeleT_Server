@@ -131,15 +131,24 @@ func (r *Router) helpGetTermsOfServiceUpdate(_ context.Context, _ *session.Sessi
 	return &tl.HelpTermsOfServiceUpdateEmpty{Expires: int32(time.Now().Unix()) + 86400}, nil
 }
 
-func (r *Router) helpGetPeerColors(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+func (r *Router) helpGetPeerColors(_ context.Context, _ *session.SessionContext, req tl.Function) (tl.Object, error) {
+	if in, ok := req.(*tl.HelpGetPeerColorsRequest); ok && in.Hash == 1 {
+		return &tl.HelpPeerColorsNotModified{}, nil
+	}
 	return &tl.HelpPeerColors{Hash: 1, Colors: nil}, nil
 }
 
-func (r *Router) helpGetPeerProfileColors(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+func (r *Router) helpGetPeerProfileColors(_ context.Context, _ *session.SessionContext, req tl.Function) (tl.Object, error) {
+	if in, ok := req.(*tl.HelpGetPeerProfileColorsRequest); ok && in.Hash == 1 {
+		return &tl.HelpPeerColorsNotModified{}, nil
+	}
 	return &tl.HelpPeerColors{Hash: 1, Colors: nil}, nil
 }
 
-func (r *Router) helpGetTimezonesList(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+func (r *Router) helpGetTimezonesList(_ context.Context, _ *session.SessionContext, req tl.Function) (tl.Object, error) {
+	if in, ok := req.(*tl.HelpGetTimezonesListRequest); ok && in.Hash == 1 {
+		return &tl.HelpTimezonesListNotModified{}, nil
+	}
 	return &tl.HelpTimezonesList{Hash: 1, Timezones: nil}, nil
 }
 

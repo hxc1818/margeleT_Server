@@ -9,23 +9,48 @@ import (
 
 // Legacy Android constructor IDs still emitted by DrKLO/Telegram.
 const (
-	LegacyLangpackGetLangPackID  uint32 = 0x9ab5c58e
-	LegacyLangpackGetStringsID   uint32 = 0x2e1ee318
-	LegacyLangpackGetLanguagesID uint32 = 0x800fd57d
-	LegacyUpdatesGetDifferenceID uint32 = 0x25939651
+	LegacyLangpackGetLangPackID   uint32 = 0x9ab5c58e
+	LegacyLangpackGetStringsID    uint32 = 0x2e1ee318
+	LegacyLangpackGetLanguagesID  uint32 = 0x800fd57d
+	LegacyUpdatesGetDifferenceID  uint32 = 0x25939651
+	LegacyAccountRegisterDeviceID uint32 = 0x637ea878
 )
 
 // ManualConstructors holds MTProto core container constructors parsed manually.
 var ManualConstructors = map[uint32]func() Object{
-	MsgContainerID:               func() Object { return &MsgContainer{} },
-	MsgCopyID:                    func() Object { return &MsgCopy{} },
-	GzipPackedID:                 func() Object { return &GzipPacked{} },
-	RPCResultID:                  func() Object { return &RPCResult{} },
-	VectorConstructorID:          func() Object { return &VectorObject[Object]{} },
-	LegacyLangpackGetLangPackID:  func() Object { return &LegacyLangpackGetLangPackRequest{} },
-	LegacyLangpackGetStringsID:   func() Object { return &LegacyLangpackGetStringsRequest{} },
-	LegacyLangpackGetLanguagesID: func() Object { return &LegacyLangpackGetLanguagesRequest{} },
-	LegacyUpdatesGetDifferenceID: func() Object { return &LegacyUpdatesGetDifferenceRequest{} },
+	MsgContainerID:                func() Object { return &MsgContainer{} },
+	MsgCopyID:                     func() Object { return &MsgCopy{} },
+	GzipPackedID:                  func() Object { return &GzipPacked{} },
+	RPCResultID:                   func() Object { return &RPCResult{} },
+	VectorConstructorID:           func() Object { return &VectorObject[Object]{} },
+	LegacyLangpackGetLangPackID:   func() Object { return &LegacyLangpackGetLangPackRequest{} },
+	LegacyLangpackGetStringsID:    func() Object { return &LegacyLangpackGetStringsRequest{} },
+	LegacyLangpackGetLanguagesID:  func() Object { return &LegacyLangpackGetLanguagesRequest{} },
+	LegacyUpdatesGetDifferenceID:  func() Object { return &LegacyUpdatesGetDifferenceRequest{} },
+	LegacyAccountRegisterDeviceID: func() Object { return &LegacyAccountRegisterDeviceRequest{} },
+}
+
+// LegacyAccountRegisterDeviceRequest implements legacy Android account.registerDevice#637ea878.
+type LegacyAccountRegisterDeviceRequest struct {
+	TokenType int32
+	Token     string
+}
+
+func (*LegacyAccountRegisterDeviceRequest) TypeID() uint32     { return LegacyAccountRegisterDeviceID }
+func (*LegacyAccountRegisterDeviceRequest) MethodName() string { return "account.registerDevice" }
+func (x *LegacyAccountRegisterDeviceRequest) Encode(b *Buffer) error {
+	b.PutInt32(x.TokenType)
+	return b.PutString(x.Token)
+}
+func (x *LegacyAccountRegisterDeviceRequest) Decode(b *Buffer) error {
+	var err error
+	if x.TokenType, err = b.Int32(); err != nil {
+		return err
+	}
+	if x.Token, err = b.String(); err != nil {
+		return err
+	}
+	return nil
 }
 
 // LegacyUpdatesGetDifferenceRequest implements legacy Android updates.getDifference#25939651.

@@ -39,6 +39,9 @@ func (r *Router) registerAccount() {
 	r.register(&tl.AccountGetChatThemesRequest{}, r.accountGetChatThemes)
 	r.register(&tl.AccountGetReactionsNotifySettingsRequest{}, r.accountGetReactionsNotifySettings)
 	r.register(&tl.AccountGetPasskeysRequest{}, r.accountGetPasskeys)
+	r.register(&tl.LegacyAccountRegisterDeviceRequest{}, func(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
+		return tl.FromBool(true), nil
+	})
 }
 
 func (r *Router) accountGetPassword(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
