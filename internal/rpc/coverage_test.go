@@ -23,18 +23,19 @@ func TestRPCCoverageReport(t *testing.T) {
 	}
 	t.Logf("TOTAL RPC coverage: %d / %d (%.1f%%)", cov.Implemented, cov.Total, float64(cov.Implemented)*100/float64(cov.Total))
 
-	stageAFull := []string{
+	stageBFull := []string{
 		"root", "channels", "stories", "stickers", "chatlists", "folders",
 		"communities", "ephemeral", "stats", "feed", "help", "contacts",
 		"auth", "users", "photos", "upload", "updates", "langpack",
+		"account", "messages",
 	}
-	for _, ns := range stageAFull {
+	for _, ns := range stageBFull {
 		p := cov.ByNamespace[ns]
 		if p[0] != p[1] {
 			t.Fatalf("namespace %s incomplete: %d / %d", ns, p[0], p[1])
 		}
 	}
-	if cov.Implemented < 344 {
-		t.Fatalf("expected >= 344 implemented RPCs after Stage A, got %d", cov.Implemented)
+	if cov.Implemented < 688 {
+		t.Fatalf("expected >= 688 implemented RPCs after Stage B, got %d", cov.Implemented)
 	}
 }

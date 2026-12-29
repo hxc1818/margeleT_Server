@@ -774,4 +774,132 @@ func TestMTProtoEndToEnd(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("communities.create: %v", err)
 	}
+
+	// 9. Stage B: account.registerDevice, Secret Chat E2E, Reactions, Chat Invite, Dialog Filters, AI Translate, Forum Topics
+	regDevObj, err := cliA.Invoke(&tl.AccountRegisterDeviceRequest{
+		TokenType:  1,
+		Token:      "apns-test-token-237",
+		AppSandbox: &tl.BoolFalse{},
+		Secret:     []byte{1, 2, 3, 4},
+		OtherUids:  []int64{},
+	})
+	if err != nil || !tl.IsTrue(regDevObj.(tl.BoolClass)) {
+		t.Fatalf("account.registerDevice: %v", err)
+	}
+
+	dhCfgObj, err := cliA.Invoke(&tl.MessagesGetDhConfigRequest{Version: 0, RandomLength: 32})
+	if err != nil {
+		t.Fatalf("messages.getDhConfig: %v", err)
+	}
+	if dhCfgObj.(*tl.MessagesDhConfig).G != 3 {
+		t.Fatalf("unexpected dh g=%d", dhCfgObj.(*tl.MessagesDhConfig).G)
+	}
+
+	reqEncObj, err := cliA.Invoke(&tl.MessagesRequestEncryptionRequest{
+		UserId:   &tl.InputUser{UserId: bob.Id, AccessHash: *bob.AccessHash},
+		RandomId: 4242,
+		GA:       []byte{0x11, 0x22, 0x33, 0x44},
+	})
+	if err != nil {
+		t.Fatalf("messages.requestEncryption: %v", err)
+	}
+	encWait := reqEncObj.(*tl.EncryptedChatWaiting)
+	accEncObj, err := cliB.Invoke(&tl.MessagesAcceptEncryptionRequest{
+		Peer:           &tl.InputEncryptedChat{ChatId: encWait.Id, AccessHash: encWait.AccessHash},
+		GB:             []byte{0x55, 0x66, 0x77, 0x88},
+		KeyFingerprint: 99887766,
+	})
+	if err != nil {
+		t.Fatalf("messages.acceptEncryption: %v", err)
+	}
+	encActive := accEncObj.(*tl.EncryptedChat)
+	if encActive.KeyFingerprint != 99887766 {
+		t.Fatalf("unexpected secret chat key_fingerprint=%d", encActive.KeyFingerprint)
+	}
+	if _, err := cliA.Invoke(&tl.MessagesSendEncryptedRequest{
+		Peer:     &tl.InputEncryptedChat{ChatId: encWait.Id, AccessHash: encWait.AccessHash},
+		RandomId: 9001,
+		Data:     []byte("e2e-encrypted-bytes"),
+	}); err != nil {
+		t.Fatalf("messages.sendEncrypted: %v", err)
+	}
+
+	rxList := []tl.ReactionClass{&tl.ReactionEmoji{Emoticon: "🔥"}}
+	if _, err := cliB.Invoke(&tl.MessagesSendReactionRequest{
+		Peer:     alicePeer,
+		MsgId:    pushedMsg.Id,
+		Reaction: &rxList,
+	}); err != nil {
+		t.Fatalf("messages.sendReaction: %v", err)
+	}
+
+	invExportObj, err := cliA.Invoke(&tl.MessagesExportChatInviteRequest{
+		Peer:  &tl.InputPeerChannel{ChannelId: ch.Id, AccessHash: *ch.AccessHash},
+		Title: tl.Ptr("Public Join"),
+	})
+	if err != nil {
+		t.Fatalf("messages.exportChatInvite: %v", err)
+	}
+	invExport := invExportObj.(*tl.ChatInviteExported)
+	chkInvObj, err := cliB.Invoke(&tl.MessagesCheckChatInviteRequest{Hash: invExport.Link})
+	if err != nil {
+		t.Fatalf("messages.checkChatInvite: %v", err)
+	}
+	if chkInvObj.(*tl.ChatInvite).Title != "Public Join" && chkInvObj.(*tl.ChatInvite).Title != "MargeleT News" {
+		t.Fatalf("unexpected checkChatInvite title=%s", chkInvObj.(*tl.ChatInvite).Title)
+	}
+
+	if _, err := cliA.Invoke(&tl.MessagesUpdateDialogFilterRequest{
+		Id: 2,
+		Filter: &tl.DialogFilter{
+			Id:       2,
+			Title:    &tl.TextWithEntities{Text: "Work"},
+			Contacts: true,
+		},
+	}); err != nil {
+		t.Fatalf("messages.updateDialogFilter: %v", err)
+	}
+	dfObj, err := cliA.Invoke(&tl.MessagesGetDialogFiltersRequest{})
+	if err != nil {
+		t.Fatalf("messages.getDialogFilters: %v", err)
+	}
+	if len(dfObj.(*tl.MessagesDialogFilters).Filters) < 2 {
+		t.Fatalf("expected >= 2 dialog filters, got %d", len(dfObj.(*tl.MessagesDialogFilters).Filters))
+	}
+
+	trSrc := []tl.TextWithEntitiesClass{&tl.TextWithEntities{Text: "Hello Stage B"}}
+	trObj, err := cliA.Invoke(&tl.MessagesTranslateTextRequest{
+		Text:   &trSrc,
+		ToLang: "zh",
+	})
+	if err != nil || len(trObj.(*tl.MessagesTranslateResult).Result) != 1 {
+		t.Fatalf("messages.translateText: %v", err)
+	}
+
+	forumChObj, err := cliA.Invoke(&tl.ChannelsCreateChannelRequest{
+		Megagroup: true,
+		Forum:     true,
+		Title:     "MargeleT Forum",
+		About:     "Topics",
+	})
+	if err != nil {
+		t.Fatalf("create forum channel: %v", err)
+	}
+	forumCh := forumChObj.(*tl.Updates).Chats[0].(*tl.Channel)
+	forumPeer := &tl.InputPeerChannel{ChannelId: forumCh.Id, AccessHash: *forumCh.AccessHash}
+	if _, err := cliA.Invoke(&tl.MessagesCreateForumTopicRequest{
+		Peer:     forumPeer,
+		Title:    "General",
+		RandomId: 777111,
+	}); err != nil {
+		t.Fatalf("messages.createForumTopic: %v", err)
+	}
+	topicsObj, err := cliA.Invoke(&tl.MessagesGetForumTopicsRequest{Peer: forumPeer, Limit: 10})
+	if err != nil {
+		t.Fatalf("messages.getForumTopics: %v", err)
+	}
+	topics := topicsObj.(*tl.MessagesForumTopics)
+	if topics.Count != 1 || topics.Topics[0].(*tl.ForumTopic).Title != "General" {
+		t.Fatalf("unexpected forum topics: %+v", topics)
+	}
 }

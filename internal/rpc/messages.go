@@ -35,10 +35,7 @@ func (r *Router) registerMessages() {
 	r.register(&tl.MessagesSearchGlobalRequest{}, r.messagesSearchGlobal)
 	r.register(&tl.MessagesGetSearchCountersRequest{}, r.messagesGetSearchCounters)
 
-	// Startup-critical getters
-	r.register(&tl.MessagesGetDialogFiltersRequest{}, func(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
-		return &tl.MessagesDialogFilters{}, nil
-	})
+	// Startup-critical getters (getDialogFilters moved to messages_social.go)
 	r.register(&tl.MessagesGetSuggestedDialogFiltersRequest{}, func(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
 		return &tl.VectorObject[tl.DialogFilterSuggestedClass]{}, nil
 	})

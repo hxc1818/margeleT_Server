@@ -7,6 +7,7 @@ import (
 	"log"
 	"strings"
 
+	"github.com/hxc1818/margeleT_Server/internal/ai"
 	"github.com/hxc1818/margeleT_Server/internal/blob"
 	"github.com/hxc1818/margeleT_Server/internal/bus"
 	"github.com/hxc1818/margeleT_Server/internal/config"
@@ -48,13 +49,14 @@ type Router struct {
 	store      *store.Store
 	blob       blob.BlobStore
 	bus        *bus.EventBus
+	ai         *ai.Client
 	codeSender CodeSender
 	logger     *log.Logger
 	handlers   map[uint32]registeredHandler
 	unimplSeen map[string]bool
 }
 
-// NewRouter constructs the RPC router and registers all M1 domain handlers.
+// NewRouter constructs the RPC router and registers all domain handlers.
 func NewRouter(cfg *config.Config, st *store.Store, bs blob.BlobStore, eb *bus.EventBus, cs CodeSender, logger *log.Logger) *Router {
 	if logger == nil {
 		logger = log.Default()
@@ -67,6 +69,7 @@ func NewRouter(cfg *config.Config, st *store.Store, bs blob.BlobStore, eb *bus.E
 		store:      st,
 		blob:       bs,
 		bus:        eb,
+		ai:         ai.NewClientFromEnv(),
 		codeSender: cs,
 		logger:     logger,
 		handlers:   make(map[uint32]registeredHandler),
@@ -90,6 +93,10 @@ func NewRouter(cfg *config.Config, st *store.Store, bs blob.BlobStore, eb *bus.E
 	r.registerEphemeral()
 	r.registerStats()
 	r.registerFeed()
+	r.registerAccountExt()
+	r.registerMessagesSecret()
+	r.registerMessagesSocial()
+	r.registerMessagesExt()
 	return r
 }
 

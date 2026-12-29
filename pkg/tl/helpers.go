@@ -123,3 +123,36 @@ func (v *VectorInt64) Decode(b *Buffer) error {
 	}
 	return nil
 }
+
+// VectorString represents a boxed TL Vector<string>.
+type VectorString struct {
+	Items []string
+}
+
+func (*VectorString) TypeID() uint32 { return VectorConstructorID }
+
+func (v *VectorString) Encode(b *Buffer) error {
+	b.PutInt32(int32(len(v.Items)))
+	for _, x := range v.Items {
+		b.PutString(x)
+	}
+	return nil
+}
+
+func (v *VectorString) Decode(b *Buffer) error {
+	n, err := b.Int32()
+	if err != nil {
+		return err
+	}
+	if n < 0 {
+		return fmt.Errorf("tl: negative vector count %d", n)
+	}
+	v.Items = make([]string, n)
+	for i := range v.Items {
+		v.Items[i], err = b.String()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
