@@ -554,6 +554,15 @@ func TestMTProtoEndToEnd(t *testing.T) {
 	if vec, ok := legacyStrObj.(*tl.VectorObject[tl.Object]); !ok || len(vec.Items) != 1 {
 		t.Fatalf("expected 1-item VectorObject of LangPackString, got %T", legacyStrObj)
 	}
+	legacyDiffObj, err := cliA.Invoke(&tl.LegacyUpdatesGetDifferenceRequest{Pts: 0, Date: int32(time.Now().Unix()), Qts: 0})
+	if err != nil {
+		t.Fatalf("legacy updates.getDifference: %v", err)
+	}
+	switch legacyDiffObj.(type) {
+	case *tl.UpdatesDifferenceEmpty, *tl.UpdatesDifference, *tl.UpdatesDifferenceSlice:
+	default:
+		t.Fatalf("unexpected legacy updates.getDifference response type: %T", legacyDiffObj)
+	}
 
 	// Resolve Bob's username from Alice
 	resObj, err := cliA.Invoke(&tl.ContactsResolveUsernameRequest{Username: "bob"})

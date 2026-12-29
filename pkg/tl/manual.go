@@ -7,11 +7,12 @@ import (
 	"io"
 )
 
-// Legacy Android langpack constructor IDs still emitted by DrKLO/Telegram.
+// Legacy Android constructor IDs still emitted by DrKLO/Telegram.
 const (
 	LegacyLangpackGetLangPackID  uint32 = 0x9ab5c58e
 	LegacyLangpackGetStringsID   uint32 = 0x2e1ee318
 	LegacyLangpackGetLanguagesID uint32 = 0x800fd57d
+	LegacyUpdatesGetDifferenceID uint32 = 0x25939651
 )
 
 // ManualConstructors holds MTProto core container constructors parsed manually.
@@ -24,6 +25,55 @@ var ManualConstructors = map[uint32]func() Object{
 	LegacyLangpackGetLangPackID:  func() Object { return &LegacyLangpackGetLangPackRequest{} },
 	LegacyLangpackGetStringsID:   func() Object { return &LegacyLangpackGetStringsRequest{} },
 	LegacyLangpackGetLanguagesID: func() Object { return &LegacyLangpackGetLanguagesRequest{} },
+	LegacyUpdatesGetDifferenceID: func() Object { return &LegacyUpdatesGetDifferenceRequest{} },
+}
+
+// LegacyUpdatesGetDifferenceRequest implements legacy Android updates.getDifference#25939651.
+type LegacyUpdatesGetDifferenceRequest struct {
+	Pts           int32
+	PtsTotalLimit *int32
+	Date          int32
+	Qts           int32
+}
+
+func (*LegacyUpdatesGetDifferenceRequest) TypeID() uint32     { return LegacyUpdatesGetDifferenceID }
+func (*LegacyUpdatesGetDifferenceRequest) MethodName() string { return "updates.getDifference" }
+func (x *LegacyUpdatesGetDifferenceRequest) Encode(b *Buffer) error {
+	var flags uint32
+	if x.PtsTotalLimit != nil {
+		flags |= 1 << 0
+	}
+	b.PutUint32(flags)
+	b.PutInt32(x.Pts)
+	if x.PtsTotalLimit != nil {
+		b.PutInt32(*x.PtsTotalLimit)
+	}
+	b.PutInt32(x.Date)
+	b.PutInt32(x.Qts)
+	return nil
+}
+func (x *LegacyUpdatesGetDifferenceRequest) Decode(b *Buffer) error {
+	flags, err := b.Uint32()
+	if err != nil {
+		return err
+	}
+	if x.Pts, err = b.Int32(); err != nil {
+		return err
+	}
+	if flags&(1<<0) != 0 {
+		v, err := b.Int32()
+		if err != nil {
+			return err
+		}
+		x.PtsTotalLimit = &v
+	}
+	if x.Date, err = b.Int32(); err != nil {
+		return err
+	}
+	if x.Qts, err = b.Int32(); err != nil {
+		return err
+	}
+	return nil
 }
 
 // LegacyLangpackGetLangPackRequest implements legacy Android langpack.getLangPack#9ab5c58e.

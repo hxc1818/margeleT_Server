@@ -1,6 +1,6 @@
 --- a/TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
 +++ b/TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
-@@ -26,8 +26,8 @@
+@@ -26,7 +26,7 @@
      public static boolean NO_SCOPED_STORAGE = Build.VERSION.SDK_INT <= 29;
      public static String BUILD_VERSION_STRING = BuildConfig.BUILD_VERSION_STRING;
  
@@ -10,7 +10,6 @@
 +    public static String APP_HASH = "d524b414d21f4d37f08684c1df41ac9c";
  
      // SafetyNet key for Google Identity SDK, set it to empty to disable
-     public static String SAFETYNET_KEY = "AIzaSyDqt8P-7F7CPCseMkOiVRgb1LY8RN1bvH8";
 --- a/TMessagesProj/jni/tgnet/Handshake.h
 +++ b/TMessagesProj/jni/tgnet/Handshake.h
 @@ -10,6 +10,7 @@

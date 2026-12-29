@@ -11,6 +11,7 @@ import (
 func (r *Router) registerUpdates() {
 	r.register(&tl.UpdatesGetStateRequest{}, r.updatesGetState)
 	r.register(&tl.UpdatesGetDifferenceRequest{}, r.updatesGetDifference)
+	r.register(&tl.LegacyUpdatesGetDifferenceRequest{}, r.updatesGetDifference)
 	r.register(&tl.UpdatesGetChannelDifferenceRequest{}, r.updatesGetChannelDifference)
 }
 
@@ -36,17 +37,26 @@ func (r *Router) updatesGetDifference(ctx context.Context, sc *session.SessionCo
 	if err != nil {
 		return nil, err
 	}
-	in := req.(*tl.UpdatesGetDifferenceRequest)
+	var pts int32
+	limit := 100
+	switch in := req.(type) {
+	case *tl.UpdatesGetDifferenceRequest:
+		pts = in.Pts
+		if in.PtsLimit != nil && *in.PtsLimit > 0 {
+			limit = int(*in.PtsLimit)
+		}
+	case *tl.LegacyUpdatesGetDifferenceRequest:
+		pts = in.Pts
+		if in.PtsTotalLimit != nil && *in.PtsTotalLimit > 0 {
+			limit = int(*in.PtsTotalLimit)
+		}
+	}
 	u, err := r.store.GetUserByID(ctx, uid)
 	if err != nil || u == nil {
 		return nil, &session.RPCError{Code: 400, Message: "USER_INVALID"}
 	}
 
-	limit := 100
-	if in.PtsLimit != nil && *in.PtsLimit > 0 {
-		limit = int(*in.PtsLimit)
-	}
-	rawUpdates, lastPTS, err := r.store.GetPTSDifference(ctx, uid, in.Pts, limit)
+	rawUpdates, lastPTS, err := r.store.GetPTSDifference(ctx, uid, pts, limit)
 	if err != nil {
 		return nil, &session.RPCError{Code: 500, Message: "INTERNAL_ERROR"}
 	}
