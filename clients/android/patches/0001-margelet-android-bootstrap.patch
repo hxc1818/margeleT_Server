@@ -1,30 +1,224 @@
-# Reference patch blueprint for DrKLO/Telegram native tgnet & BuildVars
-# Target files:
-#   - TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
-#   - TMessagesProj/jni/tgnet/Handshake.cpp
-#   - TMessagesProj/jni/tgnet/ConnectionsManager.cpp
-
 --- a/TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
 +++ b/TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
-@@ -12,6 +12,8 @@ public class BuildVars {
-     public static boolean DEBUG_VERSION = true;
-     public static boolean LOGS_ENABLED = true;
-     public static boolean USE_CLOUD_STRINGS = true;
-+    public static String MARGELET_BOOTSTRAP_URL = "http://127.0.0.1:8080/servers.json";
-+    public static String MARGELET_DYNAMIC_RSA_PEM = "";
-     public static int APP_ID = 611335;
-     public static String APP_HASH = "d524b414d21f4d37f08684c1df41ac9c";
-
---- a/TMessagesProj/jni/tgnet/ConnectionsManager.cpp
-+++ b/TMessagesProj/jni/tgnet/ConnectionsManager.cpp
-@@ -1,6 +1,10 @@
- // Hook point: ConnectionsManager::init / fillDatacenters
- // Clear official hard-coded 149.154.* datacenters when MARGELET bootstrap entries are supplied
- // and call addDatacenterAddress(dcId, host, port) for each entry returned by GET /servers.json.
-
+@@ -26,8 +26,8 @@
+     public static boolean NO_SCOPED_STORAGE = Build.VERSION.SDK_INT <= 29;
+     public static String BUILD_VERSION_STRING = BuildConfig.BUILD_VERSION_STRING;
+ 
+-    public static int APP_ID = 4;
+-    public static String APP_HASH = "014b35b6184100b085b0d0572f9b5103";
++    public static int APP_ID = 611335;
++    public static String APP_HASH = "d524b414d21f4d37f08684c1df41ac9c";
+ 
+     // SafetyNet key for Google Identity SDK, set it to empty to disable
+     public static String SAFETYNET_KEY = "AIzaSyDqt8P-7F7CPCseMkOiVRgb1LY8RN1bvH8";
+--- a/TMessagesProj/jni/tgnet/Handshake.h
++++ b/TMessagesProj/jni/tgnet/Handshake.h
+@@ -10,6 +10,7 @@
+ #define HANDSHAKE_H
+ 
+ #include <stdint.h>
++#include <string>
+ #include "Defines.h"
+ #include <openssl/bn.h>
+ 
+@@ -34,6 +35,7 @@
+     void onHandshakeConnectionConnected();
+     void onHandshakeConnectionClosed();
+     static void cleanupServerKeys();
++    static void addServerPublicKey(int64_t fingerprint, const std::string &pem);
+     HandshakeType getType();
+     ByteArray *getPendingAuthKey();
+     int64_t getPendingAuthKeyId();
 --- a/TMessagesProj/jni/tgnet/Handshake.cpp
 +++ b/TMessagesProj/jni/tgnet/Handshake.cpp
-@@ -1,6 +1,9 @@
- // Hook point: Handshake::loadPublicKey(uint64_t fingerprint)
- // Match rsa_fingerprint returned from /servers.json and parse rsa_public_key_pem via PEM_read_bio_RSAPublicKey
- // before falling back to compiled-in keys.
+@@ -9,6 +9,8 @@
+ #include <stdlib.h>
+ #include <algorithm>
+ #include <memory>
++#include <mutex>
++#include <utility>
+ #include <openssl/rand.h>
+ #include <openssl/sha.h>
+ #include <openssl/bn.h>
+@@ -34,6 +36,23 @@
+ thread_local static bool loadingCdnKeys = false;
+ thread_local static BN_CTX *bnContext = nullptr;
+ thread_local static Config *cdnConfig = nullptr;
++static std::mutex gMargeleTKeysMutex;
++static std::vector<std::pair<uint64_t, std::string>> gMargeleTKeys;
++
++void Handshake::addServerPublicKey(int64_t fingerprint, const std::string &pem) {
++    if (pem.empty()) {
++        return;
++    }
++    std::lock_guard<std::mutex> lock(gMargeleTKeysMutex);
++    uint64_t fp = static_cast<uint64_t>(fingerprint);
++    for (auto &entry : gMargeleTKeys) {
++        if (entry.first == fp) {
++            entry.second = pem;
++            return;
++        }
++    }
++    gMargeleTKeys.emplace_back(fp, pem);
++}
+ 
+ Handshake::Handshake(Datacenter *datacenter, HandshakeType type, HandshakeDelegate *handshakeDelegate) {
+     currentDatacenter = datacenter;
+@@ -362,7 +381,19 @@
+                 }
+             }
+         } else {
+-            if (serverPublicKeys.empty()) {
++            {
++                std::lock_guard<std::mutex> lock(gMargeleTKeysMutex);
++                for (uint32_t a = 0; a < count1 && keyFingerprint == 0; a++) {
++                    for (const auto &kv : gMargeleTKeys) {
++                        if ((uint64_t) result->server_public_key_fingerprints[a] == kv.first) {
++                            keyFingerprint = result->server_public_key_fingerprints[a];
++                            key = kv.second;
++                            break;
++                        }
++                    }
++                }
++            }
++            if (keyFingerprint == 0 && serverPublicKeys.empty()) {
+                 if (ConnectionsManager::getInstance(currentDatacenter->instanceNum).testBackend) {
+                     serverPublicKeys.emplace_back("-----BEGIN RSA PUBLIC KEY-----\n"
+                                                   "MIIBCgKCAQEAyMEdY1aR+sCR3ZSJrtztKTKqigvO/vBfqACJLZtS7QMgCGXJ6XIR\n"
+--- a/TMessagesProj/jni/tgnet/ConnectionsManager.h
++++ b/TMessagesProj/jni/tgnet/ConnectionsManager.h
+@@ -65,6 +65,7 @@
+     void cancelRequestsForGuid(int32_t guid);
+     void bindRequestToGuid(int32_t requestToken, int32_t guid);
+     void applyDatacenterAddress(uint32_t datacenterId, std::string ipAddress, uint32_t port);
++    void setMargeleTServer(uint32_t datacenterId, std::string ipAddress, uint32_t port, int64_t fingerprint, std::string publicKeyPem);
+     void setDelegate(ConnectiosManagerDelegate *connectiosManagerDelegate);
+     ConnectionState getConnectionState();
+     void setUserId(int64_t userId);
+--- a/TMessagesProj/jni/tgnet/ConnectionsManager.cpp
++++ b/TMessagesProj/jni/tgnet/ConnectionsManager.cpp
+@@ -3732,6 +3732,28 @@
+     });
+ }
+ 
++void ConnectionsManager::setMargeleTServer(uint32_t datacenterId, std::string ipAddress, uint32_t port, int64_t fingerprint, std::string publicKeyPem) {
++    Handshake::addServerPublicKey(fingerprint, publicKeyPem);
++    scheduleTask([&, datacenterId, ipAddress, port] {
++        Datacenter *datacenter = getDatacenterWithId(datacenterId);
++        if (datacenter == nullptr) {
++            datacenter = new Datacenter(instanceNum, datacenterId);
++            datacenters[datacenterId] = datacenter;
++        }
++        std::vector<TcpAddress> addresses;
++        addresses.emplace_back(ipAddress, port, 0, "");
++        datacenter->suspendConnections(true);
++        datacenter->replaceAddresses(addresses, 0);
++        datacenter->resetAddressAndPortNum();
++        currentDatacenterId = datacenterId;
++        saveConfig();
++        if (datacenter->isHandshakingAny()) {
++            datacenter->beginHandshake(HandshakeTypeCurrent, true);
++        }
++        updateDcSettings(datacenterId, false, false);
++    });
++}
++
+ ConnectionState ConnectionsManager::getConnectionState() {
+     return connectionState;
+ }
+--- a/TMessagesProj/jni/TgNetWrapper.cpp
++++ b/TMessagesProj/jni/TgNetWrapper.cpp
+@@ -220,6 +220,23 @@
+     }
+ }
+ 
++void setMargeleTServer(JNIEnv *env, jclass c, jint instanceNum, jint datacenterId, jstring ipAddress, jint port, jlong fingerprint, jstring publicKeyPem) {
++    const char *ipStr = env->GetStringUTFChars(ipAddress, 0);
++    const char *pemStr = publicKeyPem != nullptr ? env->GetStringUTFChars(publicKeyPem, 0) : nullptr;
++    ConnectionsManager::getInstance(instanceNum).setMargeleTServer(
++        (uint32_t) datacenterId,
++        ipStr != nullptr ? std::string(ipStr) : std::string(),
++        (uint32_t) port,
++        (int64_t) fingerprint,
++        pemStr != nullptr ? std::string(pemStr) : std::string());
++    if (ipStr != nullptr) {
++        env->ReleaseStringUTFChars(ipAddress, ipStr);
++    }
++    if (pemStr != nullptr) {
++        env->ReleaseStringUTFChars(publicKeyPem, pemStr);
++    }
++}
++
+ void setProxySettings(JNIEnv *env, jclass c, jint instanceNum, jstring address, jint port, jstring username, jstring password, jstring secret) {
+     const char *addressStr = env->GetStringUTFChars(address, 0);
+     const char *usernameStr = env->GetStringUTFChars(username, 0);
+@@ -537,6 +554,7 @@
+         {"native_cancelRequestsForGuid", "(II)V", (void *) cancelRequestsForGuid},
+         {"native_bindRequestToGuid", "(III)V", (void *) bindRequestToGuid},
+         {"native_applyDatacenterAddress", "(IILjava/lang/String;I)V", (void *) applyDatacenterAddress},
++        {"native_setMargeleTServer", "(IILjava/lang/String;IJLjava/lang/String;)V", (void *) setMargeleTServer},
+         {"native_setProxySettings", "(ILjava/lang/String;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;)V", (void *) setProxySettings},
+         {"native_getConnectionState", "(I)I", (void *) getConnectionState},
+         {"native_setUserId", "(IJ)V", (void *) setUserId},
+--- a/TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java
++++ b/TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java
+@@ -717,11 +717,12 @@
+         // Read at each account's first init, so a change takes effect after a restart.
+         native_setRustEngine(currentAccount, isMtprotoEngineEnabled(currentAccount));
+         native_init(currentAccount, version, layer, apiId, deviceModel, systemVersion, appVersion, langCode, systemLangCode, configPath, logPath, regId, cFingerprint, installer, packageId, timezoneOffset, userId, userPremium, enablePushConnection, ApplicationLoader.isNetworkOnline(), ApplicationLoader.getCurrentNetworkType(), SharedConfig.measureDevicePerformanceClass());
++        org.telegram.messenger.MargeleTBootstrap.initAndApply(currentAccount);
+         checkConnection();
+     }
+ 
+     private static boolean isMtprotoEngineEnabled(int account) {
+-        return org.telegram.messenger.AppGlobalConfig.mtprotoEngineAtStart(account);
++        return false;
+     }
+ 
+     public static void setLangCode(String langCode) {
+@@ -1051,6 +1052,7 @@
+     public static native void native_cancelRequestsForGuid(int currentAccount, int guid);
+     public static native void native_bindRequestToGuid(int currentAccount, int requestToken, int guid);
+     public static native void native_applyDatacenterAddress(int currentAccount, int datacenterId, String ipAddress, int port);
++    public static native void native_setMargeleTServer(int currentAccount, int datacenterId, String ipAddress, int port, long fingerprint, String publicKeyPem);
+     public static native int native_getConnectionState(int currentAccount);
+     public static native void native_setUserId(int currentAccount, long id);
+     public static native void native_init(int currentAccount, int version, int layer, int apiId, String deviceModel, String systemVersion, String appVersion, String langCode, String systemLangCode, String configPath, String logPath, String regId, String cFingerprint, String installer, String packageId, int timezoneOffset, long userId, boolean userPremium, boolean enablePushConnection, boolean hasNetwork, int networkType, int performanceClass);
+--- a/TMessagesProj/src/main/java/org/telegram/ui/LoginActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/LoginActivity.java
+@@ -372,6 +372,7 @@
+ 
+     private ImageView proxyButtonView;
+     private ProxyDrawable proxyDrawable;
++    private TextView margeletServerButton;
+ 
+     // Open animation stuff
+     private LinearLayout keyboardLinearLayout;
+@@ -608,6 +609,11 @@
+ 
+                 marginLayoutParams = (MarginLayoutParams) proxyButtonView.getLayoutParams();
+                 marginLayoutParams.topMargin = AndroidUtilities.dp(16) + statusBarHeight;
++
++                if (margeletServerButton != null) {
++                    marginLayoutParams = (MarginLayoutParams) margeletServerButton.getLayoutParams();
++                    marginLayoutParams.topMargin = AndroidUtilities.dp(16) + statusBarHeight;
++                }
+ 
+                 marginLayoutParams = (MarginLayoutParams) radialProgressView.getLayoutParams();
+                 marginLayoutParams.topMargin = AndroidUtilities.dp(16) + statusBarHeight;
+@@ -801,6 +807,15 @@
+         proxyButtonView.setVisibility(View.GONE);
+         sizeNotifierFrameLayout.addView(proxyButtonView, LayoutHelper.createFrame(32, 32, Gravity.RIGHT | Gravity.TOP, 16, 16, 16, 16));
+         updateProxyButton(false, true);
++
++        margeletServerButton = new TextView(context);
++        margeletServerButton.setGravity(Gravity.CENTER);
++        margeletServerButton.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);
++        margeletServerButton.setPadding(AndroidUtilities.dp(10), AndroidUtilities.dp(4), AndroidUtilities.dp(10), AndroidUtilities.dp(4));
++        margeletServerButton.setText("MargeleT Server");
++        ThemeBind.textColor(margeletServerButton, Theme.key_windowBackgroundWhiteBlueText4);
++        margeletServerButton.setOnClickListener(v -> org.telegram.messenger.MargeleTBootstrap.showServerSwitcherDialog(getParentActivity(), null));
++        sizeNotifierFrameLayout.addView(margeletServerButton, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, 32, Gravity.CENTER_HORIZONTAL | Gravity.TOP, 0, 16, 0, 0));
+ 
+         radialProgressView = new RadialProgressView(context);
+         radialProgressView.setSize(AndroidUtilities.dp(20));
