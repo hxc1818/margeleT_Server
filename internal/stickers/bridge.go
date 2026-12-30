@@ -22,28 +22,32 @@ import (
 )
 
 const (
-	DefaultBridgeURL = "https://api.fstik.app"
-	cacheTTL         = 10 * time.Minute
-	idRangeBase      = int64(800_000_000_000)
-	idRangeMod       = uint64(100_000_000_000)
+	DefaultBridgeURL  = "https://api.fstik.app"
+	defaultBotAPIBase = "https://api.telegram.org"
+	BotFileIDPrefix   = "tgbot:"
+	cacheTTL          = 10 * time.Minute
+	idRangeBase       = int64(800_000_000_000)
+	idRangeMod        = uint64(100_000_000_000)
 )
 
 // RemoteSticker describes one sticker item returned by an upstream Telegram pack bridge.
 type RemoteSticker struct {
-	DocID        int64
-	FileID       string
-	FileUniqueID string
-	Emoticon     string
-	Width        int32
-	Height       int32
-	Format       string // "static", "animated", "video"
-	MimeType     string // "image/webp", "application/x-tgsticker", "video/webm"
-	IsAnimated   bool
-	IsVideo      bool
-	IsEmoji      bool
-	ThumbFileID  string
-	ThumbWidth   int32
-	ThumbHeight  int32
+	DocID         int64
+	FileID        string
+	FileUniqueID  string
+	Emoticon      string
+	Width         int32
+	Height        int32
+	FileSize      int64
+	Format        string // "static", "animated", "video"
+	MimeType      string // "image/webp", "application/x-tgsticker", "video/webm"
+	IsAnimated    bool
+	IsVideo       bool
+	IsEmoji       bool
+	ThumbFileID   string
+	ThumbWidth    int32
+	ThumbHeight   int32
+	ThumbFileSize int64
 }
 
 // RemoteSet describes a resolved Telegram sticker or custom-emoji pack.
@@ -72,10 +76,11 @@ type downloadCall struct {
 // Bridge queries a public Telegram sticker directory (api.fstik.app by default)
 // and optional Bot API fallback, with TTL caching and singleflight downloads.
 type Bridge struct {
-	baseURL   string
-	botToken  string
-	tokenFile string
-	enabled   bool
+	baseURL    string
+	botToken   string
+	botAPIBase string
+	tokenFile  string
+	enabled    bool
 
 	metaClient *http.Client
 	fileClient *http.Client
@@ -120,6 +125,34 @@ func (b *Bridge) SetTokenFile(path string) {
 	b.mu.Lock()
 	b.tokenFile = strings.TrimSpace(path)
 	b.mu.Unlock()
+}
+
+// SetBotAPIBase overrides the Telegram Bot API base URL (used for testing).
+func (b *Bridge) SetBotAPIBase(base string) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.botAPIBase = strings.TrimRight(strings.TrimSpace(base), "/")
+	b.mu.Unlock()
+}
+
+func (b *Bridge) effectiveBotAPIBase() string {
+	if b == nil {
+		return defaultBotAPIBase
+	}
+	b.mu.Lock()
+	base := b.botAPIBase
+	b.mu.Unlock()
+	if base != "" {
+		return base
+	}
+	return defaultBotAPIBase
+}
+
+// HasBotToken reports whether an upstream Bot API token is configured or readable.
+func (b *Bridge) HasBotToken() bool {
+	return b != nil && b.effectiveBotToken() != ""
 }
 
 func (b *Bridge) effectiveBotToken() string {
@@ -215,9 +248,10 @@ func StableAccessHash(id int64) int64 {
 }
 
 type fstikThumb struct {
-	FileID string `json:"file_id"`
-	Width  int32  `json:"width"`
-	Height int32  `json:"height"`
+	FileID   string `json:"file_id"`
+	Width    int32  `json:"width"`
+	Height   int32  `json:"height"`
+	FileSize int64  `json:"file_size"`
 }
 
 type fstikSticker struct {
@@ -226,6 +260,7 @@ type fstikSticker struct {
 	Emoji        string      `json:"emoji"`
 	Width        int32       `json:"width"`
 	Height       int32       `json:"height"`
+	FileSize     int64       `json:"file_size"`
 	Format       string      `json:"format"`
 	IsAnimated   bool        `json:"is_animated"`
 	IsVideo      bool        `json:"is_video"`
@@ -365,6 +400,21 @@ func (b *Bridge) GetSetByName(ctx context.Context, shortName string) (*RemoteSet
 	}
 	b.mu.Unlock()
 
+	tok := b.effectiveBotToken()
+	b.mu.Lock()
+	customBotBase := strings.TrimSpace(b.botAPIBase) != ""
+	b.mu.Unlock()
+	preferBotAPI := tok != "" && (b.baseURL == DefaultBridgeURL || customBotBase)
+
+	var botErr error
+	if preferBotAPI {
+		var rs *RemoteSet
+		rs, botErr = b.getSetFromBotAPI(ctx, tok, short)
+		if botErr == nil && rs != nil {
+			return b.cacheSet(cacheKey, rs), nil
+		}
+	}
+
 	var rawEnv struct {
 		OK     bool            `json:"ok"`
 		Result json.RawMessage `json:"result"`
@@ -395,15 +445,15 @@ func (b *Bridge) GetSetByName(ctx context.Context, shortName string) (*RemoteSet
 	}
 
 	// Fallback 2: official Bot API getStickerSet resolves unlisted packs (e.g. t.me/addstickers/Testobjectbig2).
-	if tok := b.effectiveBotToken(); tok != "" {
-		rs, botErr := b.getSetFromBotAPI(ctx, tok, short)
-		if botErr == nil && rs != nil {
+	if !preferBotAPI && tok != "" {
+		rs, fallbackErr := b.getSetFromBotAPI(ctx, tok, short)
+		if fallbackErr == nil && rs != nil {
 			return b.cacheSet(cacheKey, rs), nil
 		}
 		if err == nil {
-			err = botErr
+			err = fallbackErr
 		}
-	} else {
+	} else if tok == "" {
 		b.mu.Lock()
 		alreadyWarned := b.warnedUnpub[cacheKey]
 		if !alreadyWarned {
@@ -420,6 +470,9 @@ func (b *Bridge) GetSetByName(ctx context.Context, shortName string) (*RemoteSet
 				log.Printf("[STICKER BRIDGE] official pack %q (%q) is not public on fstik.app; configure MARGELET_UPSTREAM_BOT_TOKEN or %s to fetch unlisted Telegram packs", short, title, hint)
 			}
 		}
+	}
+	if err == nil && botErr != nil {
+		err = botErr
 	}
 	return nil, err
 }
@@ -447,8 +500,8 @@ type botStickerSetResp struct {
 }
 
 func (b *Bridge) getSetFromBotAPI(ctx context.Context, botToken, short string) (*RemoteSet, error) {
-	u := fmt.Sprintf("https://api.telegram.org/bot%s/getStickerSet?name=%s",
-		url.PathEscape(botToken), url.QueryEscape(short))
+	u := fmt.Sprintf("%s/bot%s/getStickerSet?name=%s",
+		b.effectiveBotAPIBase(), url.PathEscape(botToken), url.QueryEscape(short))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
@@ -479,6 +532,14 @@ func (b *Bridge) getSetFromBotAPI(ctx context.Context, botToken, short string) (
 		Stickers: out.Result.Stickers,
 	}
 	rs := normalizeFstikSet(fs)
+	for i := range rs.Stickers {
+		if rs.Stickers[i].FileID != "" && !strings.HasPrefix(rs.Stickers[i].FileID, BotFileIDPrefix) {
+			rs.Stickers[i].FileID = BotFileIDPrefix + rs.Stickers[i].FileID
+		}
+		if rs.Stickers[i].ThumbFileID != "" && !strings.HasPrefix(rs.Stickers[i].ThumbFileID, BotFileIDPrefix) {
+			rs.Stickers[i].ThumbFileID = BotFileIDPrefix + rs.Stickers[i].ThumbFileID
+		}
+	}
 	return &rs, nil
 }
 
@@ -518,11 +579,24 @@ func (b *Bridge) DownloadFile(ctx context.Context, fileID, format string) ([]byt
 }
 
 func (b *Bridge) fetchFileBytes(ctx context.Context, fileID, ext, wantMime string) ([]byte, string, error) {
+	if strings.HasPrefix(fileID, BotFileIDPrefix) {
+		rawID := strings.TrimPrefix(fileID, BotFileIDPrefix)
+		tok := b.effectiveBotToken()
+		if tok == "" {
+			return nil, "", errors.New("sticker bridge upstream bot token not configured")
+		}
+		data, ct, err := b.fetchFileFromBotAPI(ctx, tok, rawID)
+		if err != nil {
+			return nil, "", err
+		}
+		return data, detectStickerMime(data, ct, wantMime), nil
+	}
 	u := fmt.Sprintf("%s/file/%s/sticker.%s", b.baseURL, url.PathEscape(fileID), ext)
 	data, ct, err := b.httpGetBytes(ctx, u)
 	if err != nil {
 		if tok := b.effectiveBotToken(); tok != "" {
-			if botData, botCT, botErr := b.fetchFileFromBotAPI(ctx, tok, fileID); botErr == nil {
+			rawID := strings.TrimPrefix(fileID, BotFileIDPrefix)
+			if botData, botCT, botErr := b.fetchFileFromBotAPI(ctx, tok, rawID); botErr == nil {
 				data, ct, err = botData, botCT, nil
 			}
 		}
@@ -535,8 +609,9 @@ func (b *Bridge) fetchFileBytes(ctx context.Context, fileID, ext, wantMime strin
 }
 
 func (b *Bridge) fetchFileFromBotAPI(ctx context.Context, botToken, fileID string) ([]byte, string, error) {
-	u := fmt.Sprintf("https://api.telegram.org/bot%s/getFile?file_id=%s",
-		url.PathEscape(botToken), url.QueryEscape(fileID))
+	apiBase := b.effectiveBotAPIBase()
+	u := fmt.Sprintf("%s/bot%s/getFile?file_id=%s",
+		apiBase, url.PathEscape(botToken), url.QueryEscape(fileID))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, "", err
@@ -561,8 +636,8 @@ func (b *Bridge) fetchFileFromBotAPI(ctx context.Context, botToken, fileID strin
 	if !out.OK || out.Result.FilePath == "" {
 		return nil, "", errors.New("bot getFile empty file_path")
 	}
-	dlURL := fmt.Sprintf("https://api.telegram.org/file/bot%s/%s",
-		url.PathEscape(botToken), strings.TrimLeft(out.Result.FilePath, "/"))
+	dlURL := fmt.Sprintf("%s/file/bot%s/%s",
+		apiBase, url.PathEscape(botToken), strings.TrimLeft(out.Result.FilePath, "/"))
 	return b.httpGetBytes(ctx, dlURL)
 }
 
@@ -671,6 +746,7 @@ func normalizeFstikSet(raw fstikSet) RemoteSet {
 
 		var thumbID string
 		var thumbW, thumbH int32
+		var thumbSize int64
 		th := st.Thumb
 		if th == nil {
 			th = st.Thumbnail
@@ -679,22 +755,25 @@ func normalizeFstikSet(raw fstikSet) RemoteSet {
 			thumbID = strings.TrimSpace(th.FileID)
 			thumbW = th.Width
 			thumbH = th.Height
+			thumbSize = th.FileSize
 		}
 		items = append(items, RemoteSticker{
-			DocID:        docID,
-			FileID:       strings.TrimSpace(st.FileID),
-			FileUniqueID: strings.TrimSpace(st.FileUniqueID),
-			Emoticon:     emo,
-			Width:        w,
-			Height:       h,
-			Format:       format,
-			MimeType:     mime,
-			IsAnimated:   isAnim,
-			IsVideo:      isVid,
-			IsEmoji:      isEmoji,
-			ThumbFileID:  thumbID,
-			ThumbWidth:   thumbW,
-			ThumbHeight:  thumbH,
+			DocID:         docID,
+			FileID:        strings.TrimSpace(st.FileID),
+			FileUniqueID:  strings.TrimSpace(st.FileUniqueID),
+			Emoticon:      emo,
+			Width:         w,
+			Height:        h,
+			FileSize:      st.FileSize,
+			Format:        format,
+			MimeType:      mime,
+			IsAnimated:    isAnim,
+			IsVideo:       isVid,
+			IsEmoji:       isEmoji,
+			ThumbFileID:   thumbID,
+			ThumbWidth:    thumbW,
+			ThumbHeight:   thumbH,
+			ThumbFileSize: thumbSize,
 		})
 	}
 	return RemoteSet{

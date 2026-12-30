@@ -1701,6 +1701,70 @@ func (s *Store) SearchMessages(ctx context.Context, ownerID int64, peerType int1
 	return out, rows.Err()
 }
 
+// ListPeerMessagesForSearch loads recent non-deleted messages for in-router search filtering and counting.
+func (s *Store) ListPeerMessagesForSearch(ctx context.Context, ownerID int64, peerType int16, peerID int64, limit int) ([]MessageRow, error) {
+	if limit <= 0 || limit > 5000 {
+		limit = 2000
+	}
+	if peerType == PeerTypeChannel && peerID != 0 {
+		rows, err := s.pool.Query(ctx, `
+			SELECT channel_id, msg_id, from_id, message, media_type, media_json, entities_json,
+			       reply_to_msg_id, date, edit_date, deleted
+			FROM channel_messages
+			WHERE channel_id = $1 AND NOT deleted
+			ORDER BY msg_id DESC LIMIT $2
+		`, peerID, limit)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var out []MessageRow
+		for rows.Next() {
+			var m MessageRow
+			if err := rows.Scan(
+				&m.PeerID, &m.MsgID, &m.FromID, &m.Message, &m.MediaType, &m.MediaJSON,
+				&m.EntitiesJSON, &m.ReplyToMsgID, &m.Date, &m.EditDate, &m.Deleted,
+			); err != nil {
+				return nil, err
+			}
+			m.OwnerID = ownerID
+			m.PeerType = PeerTypeChannel
+			m.Out = m.FromID == ownerID
+			out = append(out, m)
+		}
+		return out, rows.Err()
+	}
+
+	var rows pgx.Rows
+	var err error
+	if peerID != 0 {
+		rows, err = s.pool.Query(ctx, `
+			SELECT `+msgSelectCols+` FROM messages
+			WHERE owner_id = $1 AND peer_type = $2 AND peer_id = $3 AND NOT deleted
+			ORDER BY msg_id DESC LIMIT $4
+		`, ownerID, peerType, peerID, limit)
+	} else {
+		rows, err = s.pool.Query(ctx, `
+			SELECT `+msgSelectCols+` FROM messages
+			WHERE owner_id = $1 AND NOT deleted
+			ORDER BY date DESC, msg_id DESC LIMIT $2
+		`, ownerID, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MessageRow
+	for rows.Next() {
+		m, err := scanMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) GetPTSDifference(ctx context.Context, userID int64, fromPTS int32, limit int) ([][]byte, int32, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 100

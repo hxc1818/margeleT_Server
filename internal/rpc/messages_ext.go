@@ -1174,11 +1174,13 @@ func (r *Router) messagesGetSearchResultsCalendar(_ context.Context, sc *session
 	return &tl.MessagesSearchResultsCalendar{}, nil
 }
 
-func (r *Router) messagesGetSearchResultsPositions(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+func (r *Router) messagesGetSearchResultsPositions(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
-	return &tl.MessagesSearchResultsPositions{}, nil
+	in := req.(*tl.MessagesGetSearchResultsPositionsRequest)
+	return r.buildSearchResultsPositions(ctx, uid, sc, in)
 }
 
 func (r *Router) messagesGetAttachMenuBot(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {

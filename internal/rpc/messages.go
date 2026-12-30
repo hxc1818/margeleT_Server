@@ -774,6 +774,13 @@ func (r *Router) resolveInputMedia(ctx context.Context, authKeyID, uid int64, pt
 					DCID: docTL.DcId, Date: docTL.Date,
 					HasThumb: docTL.Thumbs != nil && len(*docTL.Thumbs) > 0,
 				}
+				if docTL.Thumbs != nil && len(*docTL.Thumbs) > 0 {
+					if ps, ok := (*docTL.Thumbs)[0].(*tl.PhotoSize); ok {
+						meta.ThumbWidth = ps.W
+						meta.ThumbHeight = ps.H
+						meta.ThumbSize = ps.Size
+					}
+				}
 				encodeAttrList(docTL.Attributes)
 			}
 		}
@@ -1439,98 +1446,6 @@ func (r *Router) messagesEditChatTitle(ctx context.Context, sc *session.SessionC
 		Users:   users,
 		Date:    int32(time.Now().Unix()),
 	}, nil
-}
-
-func (r *Router) messagesSearch(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
-	uid, err := requireAuth(sc)
-	if err != nil {
-		return nil, err
-	}
-	in := req.(*tl.MessagesSearchRequest)
-	pt, pid, _ := resolveInputPeer(sc, in.Peer)
-	rows, err := r.store.SearchMessages(ctx, uid, pt, pid, in.Q, int(in.Limit))
-	if err != nil {
-		return nil, &session.RPCError{Code: 500, Message: "INTERNAL_ERROR"}
-	}
-	tlMsgs := make([]tl.MessageClass, 0, len(rows))
-	for _, m := range rows {
-		tlMsgs = append(tlMsgs, r.messageRowToTL(m))
-	}
-	r.hydrateMessageReactions(ctx, uid, tlMsgs)
-	users, chats := r.collectPeersForMessages(ctx, uid, rows, nil, nil)
-	return &tl.MessagesMessagesSlice{
-		Count:    int32(len(tlMsgs)),
-		Messages: tlMsgs,
-		Chats:    chats,
-		Users:    users,
-	}, nil
-}
-
-func (r *Router) messagesSearchGlobal(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
-	uid, err := requireAuth(sc)
-	if err != nil {
-		return nil, err
-	}
-	in := req.(*tl.MessagesSearchGlobalRequest)
-	rows, err := r.store.SearchMessages(ctx, uid, 0, 0, in.Q, int(in.Limit))
-	if err != nil {
-		return nil, &session.RPCError{Code: 500, Message: "INTERNAL_ERROR"}
-	}
-	tlMsgs := make([]tl.MessageClass, 0, len(rows))
-	for _, m := range rows {
-		tlMsgs = append(tlMsgs, r.messageRowToTL(m))
-	}
-	r.hydrateMessageReactions(ctx, uid, tlMsgs)
-	users, chats := r.collectPeersForMessages(ctx, uid, rows, nil, nil)
-	return &tl.MessagesMessagesSlice{
-		Count:    int32(len(tlMsgs)),
-		Messages: tlMsgs,
-		Chats:    chats,
-		Users:    users,
-	}, nil
-}
-
-func messagesFilterKind(f tl.MessagesFilterClass) string {
-	switch f.(type) {
-	case *tl.InputMessagesFilterPhotos:
-		return "photo"
-	case *tl.InputMessagesFilterVideo, *tl.InputMessagesFilterRoundVideo:
-		return "video"
-	case *tl.InputMessagesFilterPhotoVideo:
-		return "photo"
-	case *tl.InputMessagesFilterDocument:
-		return "document"
-	case *tl.InputMessagesFilterVoice, *tl.InputMessagesFilterRoundVoice:
-		return "voice"
-	case *tl.InputMessagesFilterMusic:
-		return "music"
-	case *tl.InputMessagesFilterGif:
-		return "gif"
-	case *tl.InputMessagesFilterUrl:
-		return "url"
-	case *tl.InputMessagesFilterPinned:
-		return "pinned"
-	default:
-		return ""
-	}
-}
-
-func (r *Router) messagesGetSearchCounters(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
-	uid, err := requireAuth(sc)
-	if err != nil {
-		return nil, err
-	}
-	in := req.(*tl.MessagesGetSearchCountersRequest)
-	pt, pid, perr := resolveInputPeer(sc, in.Peer)
-	out := make([]tl.MessagesSearchCounterClass, 0, len(in.Filters))
-	for _, f := range in.Filters {
-		var cnt int32
-		if perr == nil {
-			cnt, _ = r.store.CountMessagesByFilter(ctx, uid, pt, pid, messagesFilterKind(f))
-		}
-		out = append(out, &tl.MessagesSearchCounter{Filter: f, Count: cnt})
-	}
-	return &tl.VectorObject[tl.MessagesSearchCounterClass]{Items: out}, nil
 }
 
 // StartScheduler polls scheduled_messages and delivers due messages until ctx is cancelled.

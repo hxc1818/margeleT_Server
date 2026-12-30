@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash/fnv"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -17,34 +18,42 @@ import (
 	"github.com/hxc1818/margeleT_Server/pkg/tl"
 )
 
+type cachedStickerThumb struct {
+	data []byte
+	mime string
+}
+
 type stickerThumbCache struct {
 	mu sync.RWMutex
-	m  map[string][]byte
+	m  map[string]cachedStickerThumb
 }
 
 func newStickerThumbCache() *stickerThumbCache {
-	return &stickerThumbCache{m: make(map[string][]byte)}
+	return &stickerThumbCache{m: make(map[string]cachedStickerThumb)}
 }
 
-func (c *stickerThumbCache) get(key string) ([]byte, bool) {
+func (c *stickerThumbCache) get(key string) (cachedStickerThumb, bool) {
 	if c == nil || key == "" {
-		return nil, false
+		return cachedStickerThumb{}, false
 	}
 	c.mu.RLock()
-	b, ok := c.m[key]
+	v, ok := c.m[key]
 	c.mu.RUnlock()
-	return b, ok
+	return v, ok
 }
 
-func (c *stickerThumbCache) set(key string, b []byte) {
+func (c *stickerThumbCache) set(key string, b []byte, mime string) {
 	if c == nil || key == "" || len(b) == 0 {
 		return
 	}
+	if mime == "" {
+		mime = "image/webp"
+	}
 	c.mu.Lock()
 	if len(c.m) >= 512 {
-		c.m = make(map[string][]byte)
+		c.m = make(map[string]cachedStickerThumb)
 	}
-	c.m[key] = b
+	c.m[key] = cachedStickerThumb{data: b, mime: mime}
 	c.mu.Unlock()
 }
 
@@ -72,17 +81,21 @@ func (r *Router) syncRemoteStickerSet(ctx context.Context, rs *stickers.RemoteSe
 			SortOrder:  int32(idx),
 		})
 		files = append(files, store.RemoteStickerFileRow{
-			DocID:        st.DocID,
-			SetID:        rs.ID,
-			RemoteFileID: st.FileID,
-			ThumbFileID:  st.ThumbFileID,
-			MimeType:     st.MimeType,
-			Width:        st.Width,
-			Height:       st.Height,
-			Emoticon:     st.Emoticon,
-			IsAnimated:   st.IsAnimated,
-			IsVideo:      st.IsVideo,
-			IsEmoji:      st.IsEmoji,
+			DocID:         st.DocID,
+			SetID:         rs.ID,
+			RemoteFileID:  st.FileID,
+			ThumbFileID:   st.ThumbFileID,
+			ThumbWidth:    st.ThumbWidth,
+			ThumbHeight:   st.ThumbHeight,
+			ThumbFileSize: st.ThumbFileSize,
+			MimeType:      st.MimeType,
+			Width:         st.Width,
+			Height:        st.Height,
+			Emoticon:      st.Emoticon,
+			IsAnimated:    st.IsAnimated,
+			IsVideo:       st.IsVideo,
+			IsEmoji:       st.IsEmoji,
+			FileSize:      st.FileSize,
 		})
 	}
 	return r.store.UpsertBridgedStickerSet(ctx, set, items, files)
@@ -99,6 +112,37 @@ func isSystemStickerSetShortName(short string) bool {
 	}
 }
 
+type stickerThumbInfo struct {
+	has  bool
+	w    int32
+	h    int32
+	size int64
+}
+
+func thumbInfoFromRemoteMap(items []store.StickerItemRow, remoteMap map[int64]*store.RemoteStickerFileRow) stickerThumbInfo {
+	for _, it := range items {
+		if m := remoteMap[it.DocumentID]; m != nil && m.ThumbFileID != "" {
+			return stickerThumbInfo{
+				has:  true,
+				w:    m.ThumbWidth,
+				h:    m.ThumbHeight,
+				size: m.ThumbFileSize,
+			}
+		}
+	}
+	for _, m := range remoteMap {
+		if m != nil && m.ThumbFileID != "" {
+			return stickerThumbInfo{
+				has:  true,
+				w:    m.ThumbWidth,
+				h:    m.ThumbHeight,
+				size: m.ThumbFileSize,
+			}
+		}
+	}
+	return stickerThumbInfo{}
+}
+
 func (r *Router) resolveStickerSetWithBridge(ctx context.Context, viewerID int64, iss tl.InputStickerSetClass) (*store.StickerSetRow, []store.StickerItemRow, error) {
 	setID, short := inputStickerSetID(iss)
 	if setID == store.Default3DStickerSetID || strings.EqualFold(short, store.Default3DStickerSetShortName) || isSystemStickerSetShortName(short) {
@@ -108,12 +152,24 @@ func (r *Router) resolveStickerSetWithBridge(ctx context.Context, viewerID int64
 		return nil, nil, store.ErrNotFound
 	}
 	ss, items, err := r.store.GetStickerSetWithItems(ctx, setID, short)
-	if (err != nil || ss == nil || len(items) == 0) && r.bridge != nil && r.bridge.Enabled() {
+	if r.bridge != nil && r.bridge.Enabled() {
 		lookupShort := strings.TrimSpace(short)
 		if lookupShort == "" && ss != nil {
 			lookupShort = ss.ShortName
 		}
-		if lookupShort != "" {
+		needsFetch := err != nil || ss == nil || len(items) == 0
+		if !needsFetch && ss.ID >= 800_000_000_000 {
+			remoteMap, _ := r.store.ListRemoteStickerFilesBySet(ctx, ss.ID)
+			if len(remoteMap) == 0 {
+				needsFetch = true
+			} else {
+				rm := remoteMap[items[0].DocumentID]
+				if rm == nil || rm.FileSize == 0 || (rm.ThumbFileID != "" && rm.ThumbFileSize == 0) || (r.bridge.HasBotToken() && !strings.HasPrefix(rm.RemoteFileID, stickers.BotFileIDPrefix)) {
+					needsFetch = true
+				}
+			}
+		}
+		if needsFetch && lookupShort != "" {
 			if rs, bErr := r.bridge.GetSetByName(ctx, lookupShort); bErr == nil && rs != nil {
 				return r.syncRemoteStickerSet(ctx, rs)
 			}
@@ -122,16 +178,28 @@ func (r *Router) resolveStickerSetWithBridge(ctx context.Context, viewerID int64
 	return ss, items, err
 }
 
-func stickerSetRowToTLState(ss *store.StickerSetRow, viewerID int64, installed, hasThumb bool) *tl.StickerSet {
+func stickerSetRowToTLState(ss *store.StickerSetRow, viewerID int64, installed bool, thumb stickerThumbInfo) *tl.StickerSet {
 	s := stickerSetRowToTL(ss, viewerID)
 	if installed {
 		now := int32(time.Now().Unix())
 		s.InstalledDate = &now
 	}
-	if hasThumb {
+	if thumb.has {
 		dc := int32(1)
-		ver := int32(1)
-		thumbs := []tl.PhotoSizeClass{&tl.PhotoSize{Type: "m", W: 128, H: 128, Size: 4096}}
+		ver := int32(2)
+		w := thumb.w
+		if w <= 0 {
+			w = 128
+		}
+		h := thumb.h
+		if h <= 0 {
+			h = 128
+		}
+		sz := int32(thumb.size)
+		if sz < 0 {
+			sz = 0
+		}
+		thumbs := []tl.PhotoSizeClass{&tl.PhotoSize{Type: "m", W: w, H: h, Size: sz}}
 		s.ThumbDcId = &dc
 		s.ThumbVersion = &ver
 		s.Thumbs = &thumbs
@@ -206,7 +274,7 @@ func (r *Router) stickerItemDocTLWithMeta(
 		}
 		sz := remoteMeta.FileSize
 		if sz <= 0 {
-			sz = 16384
+			sz = 65536
 		}
 		var ssRef tl.InputStickerSetClass = &tl.InputStickerSetEmpty{}
 		if setID != 0 {
@@ -214,7 +282,19 @@ func (r *Router) stickerItemDocTLWithMeta(
 		}
 		var thumbs *[]tl.PhotoSizeClass
 		if remoteMeta.ThumbFileID != "" {
-			th := []tl.PhotoSizeClass{&tl.PhotoSize{Type: "m", W: 128, H: 128, Size: 4096}}
+			tw := remoteMeta.ThumbWidth
+			if tw <= 0 {
+				tw = 128
+			}
+			thW := remoteMeta.ThumbHeight
+			if thW <= 0 {
+				thW = 128
+			}
+			ts := int32(remoteMeta.ThumbFileSize)
+			if ts < 0 {
+				ts = 0
+			}
+			th := []tl.PhotoSizeClass{&tl.PhotoSize{Type: "m", W: tw, H: thW, Size: ts}}
 			thumbs = &th
 		}
 		var attrs []tl.DocumentAttributeClass
@@ -261,14 +341,7 @@ func (r *Router) stickerItemDocTLWithMeta(
 func (r *Router) buildMessagesStickerSetTLBridged(ctx context.Context, viewerID int64, ss *store.StickerSetRow, items []store.StickerItemRow) *tl.MessagesStickerSet {
 	remoteMap, _ := r.store.ListRemoteStickerFilesBySet(ctx, ss.ID)
 	installed, _ := r.store.IsStickerSetInstalled(ctx, viewerID, ss.ID)
-
-	hasThumb := false
-	for _, m := range remoteMap {
-		if m != nil && m.ThumbFileID != "" {
-			hasThumb = true
-			break
-		}
-	}
+	thumb := thumbInfoFromRemoteMap(items, remoteMap)
 
 	docs := make([]tl.DocumentClass, 0, len(items))
 	packMap := make(map[string][]int64)
@@ -289,7 +362,7 @@ func (r *Router) buildMessagesStickerSetTLBridged(ctx context.Context, viewerID 
 		packs = append(packs, &tl.StickerPack{Emoticon: emo, Documents: packMap[emo]})
 	}
 	return &tl.MessagesStickerSet{
-		Set:       stickerSetRowToTLState(ss, viewerID, installed, hasThumb),
+		Set:       stickerSetRowToTLState(ss, viewerID, installed, thumb),
 		Packs:     packs,
 		Documents: docs,
 	}
@@ -303,14 +376,8 @@ func (r *Router) stickerSetRowToCoveredCtx(ctx context.Context, viewerID int64, 
 	}
 	remoteMap, _ := r.store.ListRemoteStickerFilesBySet(ctx, ss.ID)
 	installed, _ := r.store.IsStickerSetInstalled(ctx, viewerID, ss.ID)
+	thumb := thumbInfoFromRemoteMap(items, remoteMap)
 
-	hasThumb := false
-	for _, m := range remoteMap {
-		if m != nil && m.ThumbFileID != "" {
-			hasThumb = true
-			break
-		}
-	}
 	limit := len(items)
 	if limit > 5 {
 		limit = 5
@@ -321,7 +388,7 @@ func (r *Router) stickerSetRowToCoveredCtx(ctx context.Context, viewerID int64, 
 		covers = append(covers, r.stickerItemDocTLWithMeta(ctx, it.DocumentID, it.Emoticon, ss.ID, ss.AccessHash, ss.IsEmoji, remoteMap[it.DocumentID]))
 	}
 	return &tl.StickerSetMultiCovered{
-		Set:    stickerSetRowToTLState(ss, viewerID, installed, hasThumb),
+		Set:    stickerSetRowToTLState(ss, viewerID, installed, thumb),
 		Covers: covers,
 	}
 }
@@ -403,7 +470,7 @@ func (r *Router) messagesGetAllStickersBridged(ctx context.Context, sc *session.
 		if cp.IsEmoji {
 			continue
 		}
-		out = append(out, stickerSetRowToTLState(&cp, uid, true, false))
+		out = append(out, stickerSetRowToTLState(&cp, uid, true, stickerThumbInfo{}))
 		ids = append(ids, cp.ID)
 	}
 	return &tl.MessagesAllStickers{
@@ -425,13 +492,30 @@ func (r *Router) messagesGetEmojiStickersBridged(ctx context.Context, sc *sessio
 	var ids []int64
 	for i := range rows {
 		cp := rows[i]
-		out = append(out, stickerSetRowToTLState(&cp, uid, true, false))
+		out = append(out, stickerSetRowToTLState(&cp, uid, true, stickerThumbInfo{}))
 		ids = append(ids, cp.ID)
 	}
 	return &tl.MessagesAllStickers{
 		Hash: hashInt64s(ids...),
 		Sets: out,
 	}, nil
+}
+
+func isLikelyStickerShortName(q string) bool {
+	if len(q) < 2 || len(q) > 64 {
+		return false
+	}
+	c0 := q[0]
+	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) {
+		return false
+	}
+	for i := 1; i < len(q); i++ {
+		c := q[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *Router) collectMergedStickerSets(ctx context.Context, query string, isEmoji bool, limit int) []store.StickerSetRow {
@@ -453,6 +537,23 @@ func (r *Router) collectMergedStickerSets(ctx context.Context, query string, isE
 				if sErr == nil && ss != nil && !seen[ss.ID] {
 					seen[ss.ID] = true
 					sets = append(sets, *ss)
+				}
+			}
+		}
+		if q := strings.TrimSpace(query); isLikelyStickerShortName(q) {
+			hasExact := false
+			for _, s := range sets {
+				if strings.EqualFold(s.ShortName, q) {
+					hasExact = true
+					break
+				}
+			}
+			if !hasExact {
+				if rs, bErr := r.bridge.GetSetByName(ctx, q); bErr == nil && rs != nil && rs.IsEmoji == isEmoji {
+					if ss, _, sErr := r.syncRemoteStickerSet(ctx, rs); sErr == nil && ss != nil && !seen[ss.ID] {
+						seen[ss.ID] = true
+						sets = append([]store.StickerSetRow{*ss}, sets...)
+					}
 				}
 			}
 		}
@@ -742,16 +843,19 @@ func (r *Router) uploadGetRemoteSticker(ctx context.Context, loc *tl.InputDocume
 
 	if strings.TrimSpace(loc.ThumbSize) != "" && rsf.ThumbFileID != "" {
 		if cached, ok := r.thumbs.get(rsf.ThumbFileID); ok {
-			return sliceUploadRange(cached, offset, limit, "image/webp"), nil
+			return sliceUploadRange(cached.data, offset, limit, cached.mime), nil
 		}
 		if r.bridge != nil && r.bridge.Enabled() {
 			data, mime, dlErr := r.bridge.DownloadFile(ctx, rsf.ThumbFileID, "static")
 			if dlErr == nil && len(data) > 0 {
-				r.thumbs.set(rsf.ThumbFileID, data)
+				r.thumbs.set(rsf.ThumbFileID, data, mime)
 				return sliceUploadRange(data, offset, limit, mime), nil
 			}
+			log.Printf("[STICKER BRIDGE] thumb download failed doc=%d file_id=%q err=%v", rsf.DocID, rsf.ThumbFileID, dlErr)
 		}
-		return nil, &session.RPCError{Code: 400, Message: "FILE_REFERENCE_EXPIRED"}
+		if rsf.IsAnimated || rsf.IsVideo || rsf.RemoteFileID == "" {
+			return nil, &session.RPCError{Code: 400, Message: "FILE_REFERENCE_EXPIRED"}
+		}
 	}
 
 	if rsf.CachedBlobKey != "" && r.blob != nil {
@@ -774,6 +878,7 @@ func (r *Router) uploadGetRemoteSticker(ctx context.Context, loc *tl.InputDocume
 
 	data, mime, dlErr := r.bridge.DownloadFile(ctx, rsf.RemoteFileID, formatFromRemoteMeta(rsf))
 	if dlErr != nil || len(data) == 0 {
+		log.Printf("[STICKER BRIDGE] sticker download failed doc=%d file_id=%q err=%v", rsf.DocID, rsf.RemoteFileID, dlErr)
 		return nil, &session.RPCError{Code: 400, Message: "FILE_REFERENCE_EXPIRED"}
 	}
 	if r.blob != nil {
@@ -802,10 +907,10 @@ func (r *Router) uploadGetStickerSetThumb(ctx context.Context, iss tl.InputStick
 				continue
 			}
 			if cached, ok := r.thumbs.get(fileID); ok {
-				return sliceUploadRange(cached, offset, limit, "image/webp"), nil
+				return sliceUploadRange(cached.data, offset, limit, cached.mime), nil
 			}
 			if data, mime, dlErr := r.bridge.DownloadFile(ctx, fileID, format); dlErr == nil && len(data) > 0 {
-				r.thumbs.set(fileID, data)
+				r.thumbs.set(fileID, data, mime)
 				return sliceUploadRange(data, offset, limit, mime), nil
 			}
 		}

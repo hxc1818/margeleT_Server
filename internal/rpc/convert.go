@@ -240,7 +240,7 @@ func decodeStoredMediaAndService(mediaType string, mediaJSON []byte) (tl.Message
 			if th <= 0 {
 				th = 128
 			}
-			tSlice := []tl.PhotoSizeClass{&tl.PhotoSize{Type: "m", W: tw, H: th, Size: 512}}
+			tSlice := []tl.PhotoSizeClass{&tl.PhotoSize{Type: "m", W: tw, H: th, Size: meta.ThumbSize}}
 			thumbs = &tSlice
 		}
 		return nil, &tl.MessageMediaDocument{
@@ -476,6 +476,7 @@ type storedMediaMeta struct {
 	HasThumb          bool               `json:"has_thumb,omitempty"`
 	ThumbWidth        int32              `json:"thumb_w,omitempty"`
 	ThumbHeight       int32              `json:"thumb_h,omitempty"`
+	ThumbSize         int32              `json:"thumb_size,omitempty"`
 	DiceEmoticon      string             `json:"dice_emoticon,omitempty"`
 	DiceValue         int32              `json:"dice_value,omitempty"`
 	GeoLat            float64            `json:"geo_lat,omitempty"`

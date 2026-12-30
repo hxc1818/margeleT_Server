@@ -1,0 +1,3 @@
+ALTER TABLE remote_sticker_files ADD COLUMN IF NOT EXISTS thumb_width INT NOT NULL DEFAULT 0;
+ALTER TABLE remote_sticker_files ADD COLUMN IF NOT EXISTS thumb_height INT NOT NULL DEFAULT 0;
+ALTER TABLE remote_sticker_files ADD COLUMN IF NOT EXISTS thumb_file_size BIGINT NOT NULL DEFAULT 0;

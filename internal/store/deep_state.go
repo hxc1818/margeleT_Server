@@ -349,6 +349,28 @@ func (s *Store) ListPinnedMsgIDs(ctx context.Context, peerType int16, peerID int
 	return out, rows.Err()
 }
 
+// ListAllPinnedMsgIDs returns all pinned msg_id values for (peerType, peerID).
+func (s *Store) ListAllPinnedMsgIDs(ctx context.Context, peerType int16, peerID int64) (map[int32]bool, error) {
+	out := make(map[int32]bool)
+	if peerID == 0 {
+		return out, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT msg_id FROM pinned_messages WHERE peer_type = $1 AND peer_id = $2
+	`, peerType, peerID)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int32
+		if err := rows.Scan(&id); err == nil {
+			out[id] = true
+		}
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) UnpinAllMessages(ctx context.Context, peerType int16, peerID int64) (int32, error) {
 	tag, err := s.pool.Exec(ctx, `DELETE FROM pinned_messages WHERE peer_type = $1 AND peer_id = $2`, peerType, peerID)
 	if peerType == PeerTypeChannel {

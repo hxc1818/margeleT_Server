@@ -15,6 +15,9 @@ type RemoteStickerFileRow struct {
 	SetID         int64
 	RemoteFileID  string
 	ThumbFileID   string
+	ThumbWidth    int32
+	ThumbHeight   int32
+	ThumbFileSize int64
 	MimeType      string
 	Width         int32
 	Height        int32
@@ -101,22 +104,26 @@ func (s *Store) UpsertBridgedStickerSet(
 		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO remote_sticker_files (
-				doc_id, set_id, remote_file_id, thumb_file_id, mime_type,
-				width, height, emoticon, is_animated, is_video, is_emoji,
+				doc_id, set_id, remote_file_id, thumb_file_id, thumb_width, thumb_height, thumb_file_size,
+				mime_type, width, height, emoticon, is_animated, is_video, is_emoji,
 				cached_blob_key, file_size
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 			ON CONFLICT (doc_id) DO UPDATE SET
 				set_id = EXCLUDED.set_id,
 				remote_file_id = EXCLUDED.remote_file_id,
 				thumb_file_id = CASE WHEN EXCLUDED.thumb_file_id <> '' THEN EXCLUDED.thumb_file_id ELSE remote_sticker_files.thumb_file_id END,
+				thumb_width = CASE WHEN EXCLUDED.thumb_width > 0 THEN EXCLUDED.thumb_width ELSE remote_sticker_files.thumb_width END,
+				thumb_height = CASE WHEN EXCLUDED.thumb_height > 0 THEN EXCLUDED.thumb_height ELSE remote_sticker_files.thumb_height END,
+				thumb_file_size = CASE WHEN EXCLUDED.thumb_file_size > 0 THEN EXCLUDED.thumb_file_size ELSE remote_sticker_files.thumb_file_size END,
 				mime_type = EXCLUDED.mime_type,
 				width = EXCLUDED.width,
 				height = EXCLUDED.height,
 				emoticon = EXCLUDED.emoticon,
 				is_animated = EXCLUDED.is_animated,
 				is_video = EXCLUDED.is_video,
-				is_emoji = EXCLUDED.is_emoji
-		`, f.DocID, effID, f.RemoteFileID, f.ThumbFileID, mime, f.Width, f.Height, f.Emoticon, f.IsAnimated, f.IsVideo, f.IsEmoji, f.CachedBlobKey, f.FileSize); err != nil {
+				is_emoji = EXCLUDED.is_emoji,
+				file_size = CASE WHEN EXCLUDED.file_size > 0 THEN EXCLUDED.file_size ELSE remote_sticker_files.file_size END
+		`, f.DocID, effID, f.RemoteFileID, f.ThumbFileID, f.ThumbWidth, f.ThumbHeight, f.ThumbFileSize, mime, f.Width, f.Height, f.Emoticon, f.IsAnimated, f.IsVideo, f.IsEmoji, f.CachedBlobKey, f.FileSize); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -134,13 +141,13 @@ func (s *Store) GetRemoteStickerFile(ctx context.Context, docID int64) (*RemoteS
 	}
 	var r RemoteStickerFileRow
 	err := s.pool.QueryRow(ctx, `
-		SELECT doc_id, set_id, remote_file_id, thumb_file_id, mime_type,
-		       width, height, emoticon, is_animated, is_video, is_emoji,
+		SELECT doc_id, set_id, remote_file_id, thumb_file_id, thumb_width, thumb_height, thumb_file_size,
+		       mime_type, width, height, emoticon, is_animated, is_video, is_emoji,
 		       cached_blob_key, file_size
 		FROM remote_sticker_files WHERE doc_id = $1
 	`, docID).Scan(
-		&r.DocID, &r.SetID, &r.RemoteFileID, &r.ThumbFileID, &r.MimeType,
-		&r.Width, &r.Height, &r.Emoticon, &r.IsAnimated, &r.IsVideo, &r.IsEmoji,
+		&r.DocID, &r.SetID, &r.RemoteFileID, &r.ThumbFileID, &r.ThumbWidth, &r.ThumbHeight, &r.ThumbFileSize,
+		&r.MimeType, &r.Width, &r.Height, &r.Emoticon, &r.IsAnimated, &r.IsVideo, &r.IsEmoji,
 		&r.CachedBlobKey, &r.FileSize,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -159,8 +166,8 @@ func (s *Store) ListRemoteStickerFilesByIDs(ctx context.Context, docIDs []int64)
 		return out, nil
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT doc_id, set_id, remote_file_id, thumb_file_id, mime_type,
-		       width, height, emoticon, is_animated, is_video, is_emoji,
+		SELECT doc_id, set_id, remote_file_id, thumb_file_id, thumb_width, thumb_height, thumb_file_size,
+		       mime_type, width, height, emoticon, is_animated, is_video, is_emoji,
 		       cached_blob_key, file_size
 		FROM remote_sticker_files WHERE doc_id = ANY($1)
 	`, docIDs)
@@ -171,8 +178,8 @@ func (s *Store) ListRemoteStickerFilesByIDs(ctx context.Context, docIDs []int64)
 	for rows.Next() {
 		var r RemoteStickerFileRow
 		if err := rows.Scan(
-			&r.DocID, &r.SetID, &r.RemoteFileID, &r.ThumbFileID, &r.MimeType,
-			&r.Width, &r.Height, &r.Emoticon, &r.IsAnimated, &r.IsVideo, &r.IsEmoji,
+			&r.DocID, &r.SetID, &r.RemoteFileID, &r.ThumbFileID, &r.ThumbWidth, &r.ThumbHeight, &r.ThumbFileSize,
+			&r.MimeType, &r.Width, &r.Height, &r.Emoticon, &r.IsAnimated, &r.IsVideo, &r.IsEmoji,
 			&r.CachedBlobKey, &r.FileSize,
 		); err != nil {
 			return nil, err
@@ -190,8 +197,8 @@ func (s *Store) ListRemoteStickerFilesBySet(ctx context.Context, setID int64) (m
 		return out, nil
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT doc_id, set_id, remote_file_id, thumb_file_id, mime_type,
-		       width, height, emoticon, is_animated, is_video, is_emoji,
+		SELECT doc_id, set_id, remote_file_id, thumb_file_id, thumb_width, thumb_height, thumb_file_size,
+		       mime_type, width, height, emoticon, is_animated, is_video, is_emoji,
 		       cached_blob_key, file_size
 		FROM remote_sticker_files WHERE set_id = $1
 	`, setID)
@@ -202,8 +209,8 @@ func (s *Store) ListRemoteStickerFilesBySet(ctx context.Context, setID int64) (m
 	for rows.Next() {
 		var r RemoteStickerFileRow
 		if err := rows.Scan(
-			&r.DocID, &r.SetID, &r.RemoteFileID, &r.ThumbFileID, &r.MimeType,
-			&r.Width, &r.Height, &r.Emoticon, &r.IsAnimated, &r.IsVideo, &r.IsEmoji,
+			&r.DocID, &r.SetID, &r.RemoteFileID, &r.ThumbFileID, &r.ThumbWidth, &r.ThumbHeight, &r.ThumbFileSize,
+			&r.MimeType, &r.Width, &r.Height, &r.Emoticon, &r.IsAnimated, &r.IsVideo, &r.IsEmoji,
 			&r.CachedBlobKey, &r.FileSize,
 		); err != nil {
 			return nil, err
