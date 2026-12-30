@@ -8,10 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -68,9 +72,10 @@ type downloadCall struct {
 // Bridge queries a public Telegram sticker directory (api.fstik.app by default)
 // and optional Bot API fallback, with TTL caching and singleflight downloads.
 type Bridge struct {
-	baseURL  string
-	botToken string
-	enabled  bool
+	baseURL   string
+	botToken  string
+	tokenFile string
+	enabled   bool
 
 	metaClient *http.Client
 	fileClient *http.Client
@@ -79,14 +84,65 @@ type Bridge struct {
 	searchCache map[string]cacheEntry[[]RemoteSet]
 	setCache    map[string]cacheEntry[*RemoteSet]
 	inflight    map[string]*downloadCall
+	warnedUnpub map[string]bool
+}
+
+func defaultUpstreamTokenFile() string {
+	dataDir := strings.TrimSpace(os.Getenv("MARGELET_DATA_DIR"))
+	if dataDir == "" {
+		if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
+			dataDir = filepath.Join(localApp, "margeleT_Server", "data")
+		}
+	}
+	if dataDir == "" {
+		return ""
+	}
+	return filepath.Join(dataDir, "upstream_bot_token.txt")
 }
 
 // NewBridgeFromEnv creates a Bridge configured from MARGELET_STICKER_BRIDGE_URL
-// and optional MARGELET_UPSTREAM_BOT_TOKEN.
+// and optional MARGELET_UPSTREAM_BOT_TOKEN (or <MARGELET_DATA_DIR>/upstream_bot_token.txt).
 func NewBridgeFromEnv() *Bridge {
 	rawURL := strings.TrimSpace(os.Getenv("MARGELET_STICKER_BRIDGE_URL"))
 	botToken := strings.TrimSpace(os.Getenv("MARGELET_UPSTREAM_BOT_TOKEN"))
-	return NewBridge(rawURL, botToken)
+	b := NewBridge(rawURL, botToken)
+	if b != nil && b.enabled {
+		b.tokenFile = defaultUpstreamTokenFile()
+	}
+	return b
+}
+
+// SetTokenFile overrides the fallback file path read when MARGELET_UPSTREAM_BOT_TOKEN is unset.
+func (b *Bridge) SetTokenFile(path string) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.tokenFile = strings.TrimSpace(path)
+	b.mu.Unlock()
+}
+
+func (b *Bridge) effectiveBotToken() string {
+	if b == nil {
+		return ""
+	}
+	if tok := strings.TrimSpace(b.botToken); tok != "" {
+		return tok
+	}
+	if tok := strings.TrimSpace(os.Getenv("MARGELET_UPSTREAM_BOT_TOKEN")); tok != "" {
+		return tok
+	}
+	b.mu.Lock()
+	tf := b.tokenFile
+	b.mu.Unlock()
+	if tf != "" {
+		if raw, err := os.ReadFile(tf); err == nil {
+			if tok := strings.TrimSpace(string(raw)); tok != "" {
+				return tok
+			}
+		}
+	}
+	return ""
 }
 
 // NewBridge constructs a Bridge with explicit baseURL and optional Bot API token.
@@ -122,6 +178,7 @@ func NewBridge(baseURL, botToken string) *Bridge {
 		searchCache: make(map[string]cacheEntry[[]RemoteSet]),
 		setCache:    make(map[string]cacheEntry[*RemoteSet]),
 		inflight:    make(map[string]*downloadCall),
+		warnedUnpub: make(map[string]bool),
 	}
 }
 
@@ -252,6 +309,43 @@ func (b *Bridge) SearchSets(ctx context.Context, query string, isEmoji bool, lim
 	return sets, nil
 }
 
+var reTmeOGTitle = regexp.MustCompile(`(?is)<meta\s+(?:property|name)=["'](?:og|twitter):title["']\s+content=["']([^"']+)["']`)
+
+func (b *Bridge) probeTmeStickerTitle(ctx context.Context, short string) string {
+	if b == nil || b.metaClient == nil || b.baseURL != DefaultBridgeURL {
+		return ""
+	}
+	pctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	u := "https://t.me/addstickers/" + url.PathEscape(short)
+	req, err := http.NewRequestWithContext(pctx, http.MethodGet, u, nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("User-Agent", "MargeleT-StickerBridge/1.0")
+	resp, err := b.metaClient.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
+	if err != nil {
+		return ""
+	}
+	m := reTmeOGTitle.FindSubmatch(body)
+	if len(m) < 2 {
+		return ""
+	}
+	title := html.UnescapeString(strings.TrimSpace(string(m[1])))
+	title = strings.TrimPrefix(title, "Add sticker set ")
+	title = strings.TrimPrefix(title, "Add emoji set ")
+	title = strings.TrimSuffix(title, " on Telegram")
+	return strings.TrimSpace(title)
+}
+
 // GetSetByName resolves a Telegram sticker pack by its short_name (e.g. "Animals").
 func (b *Bridge) GetSetByName(ctx context.Context, shortName string) (*RemoteSet, error) {
 	if !b.Enabled() {
@@ -291,13 +385,40 @@ func (b *Bridge) GetSetByName(ctx context.Context, shortName string) (*RemoteSet
 		}
 	}
 
-	if b.botToken != "" {
-		rs, botErr := b.getSetFromBotAPI(ctx, short)
+	// Fallback 1: searchStickerSet sometimes indexes packs missed by getStickerSetByName.
+	if foundSets, sErr := b.SearchSets(ctx, short, false, 15); sErr == nil {
+		for i := range foundSets {
+			if strings.EqualFold(foundSets[i].ShortName, short) {
+				return b.cacheSet(cacheKey, &foundSets[i]), nil
+			}
+		}
+	}
+
+	// Fallback 2: official Bot API getStickerSet resolves unlisted packs (e.g. t.me/addstickers/Testobjectbig2).
+	if tok := b.effectiveBotToken(); tok != "" {
+		rs, botErr := b.getSetFromBotAPI(ctx, tok, short)
 		if botErr == nil && rs != nil {
 			return b.cacheSet(cacheKey, rs), nil
 		}
 		if err == nil {
 			err = botErr
+		}
+	} else {
+		b.mu.Lock()
+		alreadyWarned := b.warnedUnpub[cacheKey]
+		if !alreadyWarned {
+			b.warnedUnpub[cacheKey] = true
+		}
+		tf := b.tokenFile
+		b.mu.Unlock()
+		if !alreadyWarned {
+			if title := b.probeTmeStickerTitle(ctx, short); title != "" {
+				hint := tf
+				if hint == "" {
+					hint = "data/upstream_bot_token.txt"
+				}
+				log.Printf("[STICKER BRIDGE] official pack %q (%q) is not public on fstik.app; configure MARGELET_UPSTREAM_BOT_TOKEN or %s to fetch unlisted Telegram packs", short, title, hint)
+			}
 		}
 	}
 	return nil, err
@@ -325,9 +446,9 @@ type botStickerSetResp struct {
 	} `json:"result"`
 }
 
-func (b *Bridge) getSetFromBotAPI(ctx context.Context, short string) (*RemoteSet, error) {
+func (b *Bridge) getSetFromBotAPI(ctx context.Context, botToken, short string) (*RemoteSet, error) {
 	u := fmt.Sprintf("https://api.telegram.org/bot%s/getStickerSet?name=%s",
-		url.PathEscape(b.botToken), url.QueryEscape(short))
+		url.PathEscape(botToken), url.QueryEscape(short))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
@@ -399,9 +520,11 @@ func (b *Bridge) DownloadFile(ctx context.Context, fileID, format string) ([]byt
 func (b *Bridge) fetchFileBytes(ctx context.Context, fileID, ext, wantMime string) ([]byte, string, error) {
 	u := fmt.Sprintf("%s/file/%s/sticker.%s", b.baseURL, url.PathEscape(fileID), ext)
 	data, ct, err := b.httpGetBytes(ctx, u)
-	if err != nil && b.botToken != "" {
-		if botData, botCT, botErr := b.fetchFileFromBotAPI(ctx, fileID); botErr == nil {
-			data, ct, err = botData, botCT, nil
+	if err != nil {
+		if tok := b.effectiveBotToken(); tok != "" {
+			if botData, botCT, botErr := b.fetchFileFromBotAPI(ctx, tok, fileID); botErr == nil {
+				data, ct, err = botData, botCT, nil
+			}
 		}
 	}
 	if err != nil {
@@ -411,9 +534,9 @@ func (b *Bridge) fetchFileBytes(ctx context.Context, fileID, ext, wantMime strin
 	return data, mime, nil
 }
 
-func (b *Bridge) fetchFileFromBotAPI(ctx context.Context, fileID string) ([]byte, string, error) {
+func (b *Bridge) fetchFileFromBotAPI(ctx context.Context, botToken, fileID string) ([]byte, string, error) {
 	u := fmt.Sprintf("https://api.telegram.org/bot%s/getFile?file_id=%s",
-		url.PathEscape(b.botToken), url.QueryEscape(fileID))
+		url.PathEscape(botToken), url.QueryEscape(fileID))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, "", err
@@ -439,7 +562,7 @@ func (b *Bridge) fetchFileFromBotAPI(ctx context.Context, fileID string) ([]byte
 		return nil, "", errors.New("bot getFile empty file_path")
 	}
 	dlURL := fmt.Sprintf("https://api.telegram.org/file/bot%s/%s",
-		url.PathEscape(b.botToken), strings.TrimLeft(out.Result.FilePath, "/"))
+		url.PathEscape(botToken), strings.TrimLeft(out.Result.FilePath, "/"))
 	return b.httpGetBytes(ctx, dlURL)
 }
 

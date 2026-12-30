@@ -408,7 +408,7 @@ func ComputeTONMessageBodyHashB64(boc []byte) (string, bool) {
 		if !skipVarUint16() || !skipVarUint16() { // ihr_fee, fwd_fee
 			return fallback()
 		}
-		if _, ok := br.readBits(64 + 32); !ok { // created_lt, created_at
+		if !br.skipBits(64 + 32) { // created_lt, created_at
 			return fallback()
 		}
 	} else {

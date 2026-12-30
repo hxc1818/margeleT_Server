@@ -1560,7 +1560,7 @@ func (r *Router) messagesSendMultiMedia(ctx context.Context, sc *session.Session
 			continue
 		}
 		mediaJSON, _ := json.Marshal(meta)
-		entJSON := encodeEntities(sm.Entities)
+		entJSON := encodeEntities(normalizeAndParseEntities(sm.Message, sm.Entities, uid))
 		res, err := r.deliverMessage(ctx, sc, uid, pt, pid, sm.RandomId, sm.Message, mediaType, mediaJSON, entJSON, replyTo)
 		if err != nil {
 			continue

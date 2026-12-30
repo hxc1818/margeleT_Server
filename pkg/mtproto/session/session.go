@@ -25,6 +25,7 @@ type AuthKeyRecord struct {
 	DeviceModel   string
 	SystemVersion string
 	AppVersion    string
+	LangPack      string
 	LangCode      string
 }
 
@@ -33,7 +34,7 @@ type KeyStore interface {
 	handshake.AuthKeyStore
 	GetAuthKey(ctx context.Context, authKeyID int64) (*AuthKeyRecord, error)
 	GetSalts(ctx context.Context, authKeyID int64, limit int) (current int64, future []tl.FutureSalt, err error)
-	UpdateAuthKeyMeta(ctx context.Context, authKeyID int64, layer int32, deviceModel, systemVersion, appVersion, langCode string) error
+	UpdateAuthKeyMeta(ctx context.Context, authKeyID int64, layer int32, deviceModel, systemVersion, appVersion, langPack, langCode string) error
 }
 
 // PushBus allows a session to receive live server-pushed Updates for a logged-in user.
@@ -60,6 +61,7 @@ type SessionContext struct {
 	DeviceModel   string
 	SystemVersion string
 	AppVersion    string
+	LangPack      string
 	LangCode      string
 	RemoteAddr    string
 
@@ -327,6 +329,7 @@ func (s *Server) ServeConn(ctx context.Context, rawConn *transport.Conn) {
 			DeviceModel:   recSnapshot.DeviceModel,
 			SystemVersion: recSnapshot.SystemVersion,
 			AppVersion:    recSnapshot.AppVersion,
+			LangPack:      recSnapshot.LangPack,
 			LangCode:      recSnapshot.LangCode,
 			RemoteAddr:    rawConn.RemoteAddr().String(),
 		}
@@ -340,7 +343,7 @@ func (s *Server) ServeConn(ctx context.Context, rawConn *transport.Conn) {
 			startPush(uid, recSnapshot.AuthKeyID)
 		}
 
-		s.handleEnvelope(ctx, sc, env.MsgID, env.Payload, sendEncrypted, func(layer int32, dm, sv, av, lc string) {
+		s.handleEnvelope(ctx, sc, env.MsgID, env.Payload, sendEncrypted, func(layer int32, dm, sv, av, lp, lc string) {
 			mu.Lock()
 			if authRec != nil {
 				if layer > 0 {
@@ -350,11 +353,12 @@ func (s *Server) ServeConn(ctx context.Context, rawConn *transport.Conn) {
 					authRec.DeviceModel = dm
 					authRec.SystemVersion = sv
 					authRec.AppVersion = av
+					authRec.LangPack = lp
 					authRec.LangCode = lc
 				}
 			}
 			mu.Unlock()
-			_ = s.store.UpdateAuthKeyMeta(ctx, recSnapshot.AuthKeyID, layer, dm, sv, av, lc)
+			_ = s.store.UpdateAuthKeyMeta(ctx, recSnapshot.AuthKeyID, layer, dm, sv, av, lp, lc)
 		})
 	}
 }
@@ -365,7 +369,7 @@ func (s *Server) handleEnvelope(
 	msgID int64,
 	payload []byte,
 	sendEncrypted func(obj tl.Object, contentRelated bool, isResponse bool) error,
-	onMeta func(layer int32, dm, sv, av, lc string),
+	onMeta func(layer int32, dm, sv, av, lp, lc string),
 ) {
 	obj, err := tl.Unmarshal(payload)
 	if err != nil {
@@ -387,7 +391,7 @@ func (s *Server) dispatchObject(
 	msgID int64,
 	obj tl.Object,
 	sendEncrypted func(obj tl.Object, contentRelated bool, isResponse bool) error,
-	onMeta func(layer int32, dm, sv, av, lc string),
+	onMeta func(layer int32, dm, sv, av, lp, lc string),
 ) {
 	switch v := obj.(type) {
 	case *tl.MsgContainer:
@@ -467,19 +471,20 @@ func (s *Server) dispatchObject(
 	}
 }
 
-func unwrapInvokeWrappers(sc *SessionContext, obj tl.Object, onMeta func(layer int32, dm, sv, av, lc string)) tl.Object {
+func unwrapInvokeWrappers(sc *SessionContext, obj tl.Object, onMeta func(layer int32, dm, sv, av, lp, lc string)) tl.Object {
 	for {
 		switch w := obj.(type) {
 		case *tl.InvokeWithLayerRequest:
 			sc.Layer = w.Layer
-			onMeta(w.Layer, "", "", "", "")
+			onMeta(w.Layer, "", "", "", "", "")
 			obj = w.Query
 		case *tl.InitConnectionRequest:
 			sc.DeviceModel = w.DeviceModel
 			sc.SystemVersion = w.SystemVersion
 			sc.AppVersion = w.AppVersion
+			sc.LangPack = w.LangPack
 			sc.LangCode = w.LangCode
-			onMeta(0, w.DeviceModel, w.SystemVersion, w.AppVersion, w.LangCode)
+			onMeta(0, w.DeviceModel, w.SystemVersion, w.AppVersion, w.LangPack, w.LangCode)
 			obj = w.Query
 		case *tl.InvokeWithoutUpdatesRequest:
 			obj = w.Query

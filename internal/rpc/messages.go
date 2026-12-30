@@ -652,7 +652,8 @@ func (r *Router) messagesSendMessage(ctx context.Context, sc *session.SessionCon
 			return nil, err
 		}
 	}
-	entJSON := encodeEntities(in.Entities)
+	ents := normalizeAndParseEntities(in.Message, in.Entities, uid)
+	entJSON := encodeEntities(ents)
 	if in.ScheduleDate != nil && *in.ScheduleDate > int32(time.Now().Unix()) {
 		schedMsgID, serr := r.store.SaveScheduledMessage(ctx, uid, pt, pid, in.Message, time.Unix(int64(*in.ScheduleDate), 0))
 		if serr != nil {
@@ -668,7 +669,7 @@ func (r *Router) messagesSendMessage(ctx context.Context, sc *session.SessionCon
 						PeerId:   peerToTL(pt, pid),
 						Date:     *in.ScheduleDate,
 						Message:  in.Message,
-						Entities: in.Entities,
+						Entities: ents,
 					},
 				},
 			},
@@ -881,7 +882,8 @@ func (r *Router) messagesSendMedia(ctx context.Context, sc *session.SessionConte
 	if err != nil {
 		return nil, err
 	}
-	entJSON := encodeEntities(in.Entities)
+	ents := normalizeAndParseEntities(in.Message, in.Entities, uid)
+	entJSON := encodeEntities(ents)
 
 	if in.ScheduleDate != nil && *in.ScheduleDate > int32(time.Now().Unix()) {
 		schedMsgID, serr := r.store.SaveScheduledMessage(ctx, uid, pt, pid, in.Message, time.Unix(int64(*in.ScheduleDate), 0))
@@ -896,7 +898,7 @@ func (r *Router) messagesSendMedia(ctx context.Context, sc *session.SessionConte
 							PeerId:   peerToTL(pt, pid),
 							Date:     *in.ScheduleDate,
 							Message:  in.Message,
-							Entities: in.Entities,
+							Entities: ents,
 						},
 					},
 				},
@@ -930,7 +932,7 @@ func (r *Router) messagesEditMessage(ctx context.Context, sc *session.SessionCon
 	if in.Message != nil {
 		newText = *in.Message
 	}
-	entJSON := encodeEntities(in.Entities)
+	entJSON := encodeEntities(normalizeAndParseEntities(newText, in.Entities, uid))
 	now := int32(time.Now().Unix())
 	var exclSelf int64
 	if sc != nil {

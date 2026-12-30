@@ -3,6 +3,8 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
@@ -756,15 +758,15 @@ func TestParityAuditEndToEnd(t *testing.T) {
 	}
 
 	// -------------------------------------------------------------------------
-	// 3. GRAM Wallet: BackupEnabled, appConfigHash=4, Strict 50 GRAM BOC, EmulateTrace
+	// 3. GRAM Wallet: BackupEnabled, appConfigHash=5, Strict 50 GRAM BOC, EmulateTrace
 	// -------------------------------------------------------------------------
 	appCfgObj, err := cliA.Invoke(&tl.HelpGetAppConfigRequest{Hash: 0})
 	if err != nil {
 		t.Fatalf("help.getAppConfig: %v", err)
 	}
 	appCfg := appCfgObj.(*tl.HelpAppConfig)
-	if appCfg.Hash != 4 {
-		t.Fatalf("expected appConfig.Hash=4, got %d", appCfg.Hash)
+	if appCfg.Hash != 5 {
+		t.Fatalf("expected appConfig.Hash=5, got %d", appCfg.Hash)
 	}
 
 	wStateA := func() *tl.WalletState {
@@ -1046,5 +1048,176 @@ func TestParityAuditEndToEnd(t *testing.T) {
 	}
 	if !sawBridgedSticker {
 		t.Fatalf("expected Bob to receive bridged sticker MessageMediaDocument with DocumentAttributeSticker")
+	}
+
+	// -------------------------------------------------------------------------
+	// 5. Auto-Entities (Links / @mentions / UTF-16) & @wallet Username Resolve
+	// -------------------------------------------------------------------------
+	entityMsgText := "🔥点开 https://t.me/addstickers/Testobjectbig2 和 @wallet 以及 @BotFather #test /start"
+	if _, err := cliA.Invoke(&tl.MessagesSendMessageRequest{
+		Peer:     bobInputPeer,
+		Message:  entityMsgText,
+		RandomId: time.Now().UnixNano(),
+	}); err != nil {
+		t.Fatalf("messages.sendMessage(entities): %v", err)
+	}
+	var sawEntityMsg *tl.Message
+	for _, mc := range getHistoryMsgs(cliB, aliceInputPeer) {
+		if msg, ok := mc.(*tl.Message); ok && msg.Message == entityMsgText {
+			sawEntityMsg = msg
+			break
+		}
+	}
+	if sawEntityMsg == nil || sawEntityMsg.Entities == nil || len(*sawEntityMsg.Entities) < 5 {
+		t.Fatalf("expected >=5 auto-parsed entities on fetched message, got %#v", sawEntityMsg)
+	}
+	var hasStickerURL, hasWalletMention bool
+	wantURLLen := int32(len("https://t.me/addstickers/Testobjectbig2"))
+	for _, ent := range *sawEntityMsg.Entities {
+		switch e := ent.(type) {
+		case *tl.MessageEntityUrl:
+			// 🔥(2) + "点开 "(3) = offset 5
+			if e.Offset == 5 && e.Length == wantURLLen {
+				hasStickerURL = true
+			}
+		case *tl.MessageEntityMention:
+			if e.Length == int32(len("@wallet")) {
+				hasWalletMention = true
+			}
+		}
+	}
+	if !hasStickerURL || !hasWalletMention {
+		t.Fatalf("expected URL@UTF16(5,%d) and @wallet mention, got ents=%#v", wantURLLen, *sawEntityMsg.Entities)
+	}
+
+	resolvedWalletObj, err := cliA.Invoke(&tl.ContactsResolveUsernameRequest{Username: "@wallet"})
+	if err != nil {
+		t.Fatalf("contacts.resolveUsername(@wallet): %v", err)
+	}
+	resolvedWallet := resolvedWalletObj.(*tl.ContactsResolvedPeer)
+	if len(resolvedWallet.Users) == 0 {
+		t.Fatalf("expected resolved @wallet user, got %+v", resolvedWallet)
+	}
+
+	// -------------------------------------------------------------------------
+	// 6. Wallet Single-Session Share Fetch & Canonical Raw Toncenter Addresses
+	// -------------------------------------------------------------------------
+	expObj, err := cliA.Invoke(&tl.WalletExportSecretPhraseRequest{})
+	if err != nil {
+		t.Fatalf("wallet.exportSecretPhrase(single-session): %v", err)
+	}
+	expParts := expObj.(*tl.WalletSecretPhraseParts)
+	if len(expParts.Dcs) != 3 {
+		t.Fatalf("expected 3 DCs, got %+v", expParts)
+	}
+	var shareSeed [ed25519.SeedSize]byte
+	if _, err := rand.Read(shareSeed[:]); err != nil {
+		t.Fatal(err)
+	}
+	sharePub := ed25519.NewKeyFromSeed(shareSeed[:]).Public().(ed25519.PublicKey)
+	sameSessShares := make([][]byte, 0, 3)
+	for i := 0; i < 3; i++ {
+		// Intentionally do NOT change cliA.sessionID to verify single-session clients reconstruct phrase cleanly.
+		partObj, perr := cliA.Invoke(&tl.WalletFetchEncryptedSecretPhrasePartRequest{
+			Token:     expParts.Token,
+			PublicKey: []byte(sharePub),
+		})
+		if perr != nil {
+			t.Fatalf("single-session fetchEncryptedSecretPhrasePart[%d]: %v", i, perr)
+		}
+		opened, oerr := store.OpenWalletPhrasePart(shareSeed[:], partObj.(*tl.WalletEncryptedSecretPhrasePart).Data)
+		if oerr != nil {
+			t.Fatalf("OpenWalletPhrasePart[%d]: %v", i, oerr)
+		}
+		sameSessShares = append(sameSessShares, opened)
+	}
+	rebuiltSeed, err := store.CombineWalletSeedXOR(sameSessShares)
+	if err != nil {
+		t.Fatalf("CombineWalletSeedXOR: %v", err)
+	}
+	rebuiltMnemonic := strings.Join(strings.Fields(strings.TrimSpace(string(rebuiltSeed))), " ")
+	if !store.ValidateMnemonic(rebuiltMnemonic) {
+		t.Fatalf("single-session rebuilt mnemonic invalid: %q", rebuiltMnemonic)
+	}
+	_, rebuiltPub, _, err := store.DeriveRotationHalfKey(rebuiltMnemonic)
+	if err != nil || !bytes.Equal(rebuiltPub, wStateA.PublicKey) {
+		t.Fatalf("single-session rebuilt pubkey %x != state pubkey %x", rebuiltPub, wStateA.PublicKey)
+	}
+
+	rawNormA, _, _ := store.NormalizeTONAddress(wStateA.Address)
+	wantRawUpperA := rawNormA[:2] + strings.ToUpper(rawNormA[2:])
+	for _, ep := range []struct {
+		path string
+		key  string
+	}{
+		{"/api/v3/walletStates", "wallets"},
+		{"/api/v3/accountStates", "accounts"},
+	} {
+		tcRes, tcErr := cliA.Invoke(&tl.ToncenterPerformApiRequestRequest{
+			Endpoint: ep.path,
+			Query:    tl.Ptr("address=" + wStateA.Address),
+		})
+		if tcErr != nil {
+			t.Fatalf("%s: %v", ep.path, tcErr)
+		}
+		var parsed map[string]any
+		_ = json.Unmarshal([]byte(tcRes.(*tl.ToncenterApiResponse).Response.(*tl.DataJSON).Data), &parsed)
+		arr := parsed[ep.key].([]any)
+		first := arr[0].(map[string]any)
+		book := parsed["address_book"].(map[string]any)
+		if first["address"] != wantRawUpperA || book[wantRawUpperA].(map[string]any)["user_friendly"] != wStateA.Address {
+			t.Fatalf("%s canonical raw mismatch: entry=%+v book=%+v wantRaw=%q", ep.path, first, book, wantRawUpperA)
+		}
+	}
+
+	// -------------------------------------------------------------------------
+	// 7. Complete Chinese Language Packs (Desktop + Android)
+	// -------------------------------------------------------------------------
+	langsObj, err := cliA.Invoke(&tl.LangpackGetLanguagesRequest{LangPack: "tdesktop"})
+	if err != nil {
+		t.Fatalf("langpack.getLanguages: %v", err)
+	}
+	langs := langsObj.(*tl.VectorObject[tl.Object]).Items
+	var sawZhHansDesktop bool
+	for _, lo := range langs {
+		if l, ok := lo.(*tl.LangPackLanguage); ok && l.LangCode == "zh-hans" && l.StringsCount > 3000 {
+			sawZhHansDesktop = true
+		}
+	}
+	if !sawZhHansDesktop {
+		t.Fatalf("expected tdesktop zh-hans with >3000 strings in getLanguages")
+	}
+
+	tdPackObj, err := cliA.Invoke(&tl.LangpackGetLangPackRequest{LangPack: "tdesktop", LangCode: "zh-hans"})
+	if err != nil {
+		t.Fatalf("langpack.getLangPack(tdesktop, zh-hans): %v", err)
+	}
+	tdPack := tdPackObj.(*tl.LangPackDifference)
+	if len(tdPack.Strings) <= 3000 || tdPack.Version < 2 {
+		t.Fatalf("expected >3000 strings and version>=2 for tdesktop zh-hans, got len=%d ver=%d", len(tdPack.Strings), tdPack.Version)
+	}
+
+	tdDiffObj, err := cliA.Invoke(&tl.LangpackGetDifferenceRequest{LangPack: "tdesktop", LangCode: "zh-hans", FromVersion: 1})
+	if err != nil || len(tdDiffObj.(*tl.LangPackDifference).Strings) <= 3000 {
+		t.Fatalf("langpack.getDifference(fromVersion=1) failed or empty: err=%v", err)
+	}
+
+	andPackObj, err := cliA.Invoke(&tl.LegacyLangpackGetLangPackRequest{LangCode: "zh_hans"})
+	if err != nil {
+		t.Fatalf("legacy langpack.getLangPack(android, zh_hans): %v", err)
+	}
+	andPack := andPackObj.(*tl.LangPackDifference)
+	if len(andPack.Strings) <= 3000 {
+		t.Fatalf("expected >3000 strings for android zh_hans, got len=%d", len(andPack.Strings))
+	}
+	var sawAndroidPlural bool
+	for _, sc := range andPack.Strings {
+		if pl, ok := sc.(*tl.LangPackStringPluralized); ok && pl.OtherValue != "" {
+			sawAndroidPlural = true
+			break
+		}
+	}
+	if !sawAndroidPlural {
+		t.Fatalf("expected Android LangPackStringPluralized entries in zh_hans pack")
 	}
 }

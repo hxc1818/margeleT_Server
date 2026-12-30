@@ -490,6 +490,94 @@ func TestParseTONTransferBOCStrictMessageRelaxedAndBodyHash(t *testing.T) {
 	}
 }
 
+func TestComputeTONMessageBodyHashB64InternalMessage(t *testing.T) {
+	destUQ, _, err := DeriveWalletRev00Address(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Construct a strict internal message (int_msg_info$0) with body in ref cell1.
+	relaxed := buildStrictMessageRelaxedCell(destUQ, 25_000_000_000)
+	// Patch ref flag (body=^Cell at last bit) and add 1 ref pointing to cell1.
+	relaxed[0] |= 0x01 // refsCount = 1
+	// Toggle body=1 (last data bit before stop bit): in buildStrictMessageRelaxedCell, body=0 bit is at d2-derived bit before stop-bit.
+	// Build explicitly cleanly with body=^Cell -> cell1:
+	destRaw, _ := base64.RawURLEncoding.DecodeString(destUQ)
+	destHash := destRaw[2:34]
+	var buf []byte
+	var cur byte
+	var cb int
+	pushBit := func(bit uint64) {
+		cur = (cur << 1) | byte(bit&1)
+		cb++
+		if cb == 8 {
+			buf = append(buf, cur)
+			cur = 0
+			cb = 0
+		}
+	}
+	pushBits := func(val uint64, n int) {
+		for i := n - 1; i >= 0; i-- {
+			pushBit((val >> i) & 1)
+		}
+	}
+	pushBits(0b011000, 6)
+	pushBits(0b100, 3)
+	pushBits(0, 8)
+	for _, x := range destHash {
+		pushBits(uint64(x), 8)
+	}
+	pushBits(5, 4)
+	pushBits(25_000_000_000, 40)
+	pushBit(0)      // extra_currencies
+	pushBits(0, 4)  // ihr_fee
+	pushBits(0, 4)  // fwd_fee
+	pushBits(0, 64) // created_lt
+	pushBits(0, 32) // created_at
+	pushBit(0)      // init = none
+	pushBit(1)      // body = right(^Cell)
+	padded := cb > 0
+	if cb > 0 {
+		pushBit(1)
+		for cb != 0 {
+			pushBit(0)
+		}
+	}
+	d2 := byte(len(buf) * 2)
+	if padded {
+		d2--
+	}
+	cell0 := append([]byte{0x01, d2}, buf...)
+	cell0 = append(cell0, 1)
+
+	bodyPayload := []byte{0xca, 0xfe, 0xba, 0xbe}
+	cell1 := append([]byte{0x00, byte(len(bodyPayload) * 2)}, bodyPayload...)
+	_ = relaxed
+
+	totSize := len(cell0) + len(cell1)
+	var hdr [12]byte
+	binary.BigEndian.PutUint32(hdr[0:4], 0xb5ee9c72)
+	hdr[4] = 0x01
+	hdr[5] = 0x02
+	hdr[6] = 2
+	hdr[7] = 1
+	hdr[8] = 0
+	binary.BigEndian.PutUint16(hdr[9:11], uint16(totSize))
+	hdr[11] = 0
+	boc := append(hdr[:], cell0...)
+	boc = append(boc, cell1...)
+
+	gotHash, ok := ComputeTONMessageBodyHashB64(boc)
+	if !ok || gotHash == "" {
+		t.Fatalf("ComputeTONMessageBodyHashB64(int_msg_info$0) returned ok=%v hash=%q", ok, gotHash)
+	}
+	cells, _, _ := parseBOCCells(boc)
+	hashes, _ := computeCellReprHashes(cells)
+	wantHash := base64.StdEncoding.EncodeToString(hashes[1][:])
+	if gotHash != wantHash {
+		t.Fatalf("internal body hash mismatch: got %s, want %s", gotHash, wantHash)
+	}
+}
+
 func bytesRepeatByte(b byte, n int) []byte {
 	out := make([]byte, n)
 	for i := range out {

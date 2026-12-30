@@ -372,7 +372,7 @@ func buildTLMessage(
 			Date:     int32(date.Unix()),
 			Message:  text,
 			Media:    media,
-			Entities: decodeStoredEntities(entitiesJSON),
+			Entities: normalizeAndParseEntities(text, decodeStoredEntities(entitiesJSON), 0),
 			EditDate: editDatePtr,
 			Views:    views,
 			Forwards: forwards,

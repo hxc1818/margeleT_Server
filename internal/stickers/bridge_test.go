@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -191,5 +193,53 @@ func TestBridgeSearchGetAndSingleflightDownload(t *testing.T) {
 	webpData, webpMime, err := b.DownloadFile(context.Background(), "THUMB_1", "static")
 	if err != nil || webpMime != "image/webp" || len(webpData) != len(webpPayload) {
 		t.Fatalf("DownloadFile webp unexpected: len=%d mime=%q err=%v", len(webpData), webpMime, err)
+	}
+}
+
+func TestBridgeSearchFallbackAndTokenFile(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/getStickerSetByName":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"ok":false,"error_code":404,"message":"STICKER_SET_NOT_PUBLIC"}`))
+		case "/searchStickerSet":
+			var req struct {
+				Query string `json:"query"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"result": map[string]any{
+					"stickerSets": []any{
+						map[string]any{
+							"name":  "HiddenSearchPack",
+							"title": "Hidden Search Pack",
+							"kind":  "regular",
+							"stickers": []any{
+								map[string]any{"file_id": "FID_H1", "emoji": "😎"},
+							},
+						},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	b := NewBridge(srv.URL, "")
+	rs, err := b.GetSetByName(context.Background(), "hiddensearchpack")
+	if err != nil || rs == nil || rs.ShortName != "HiddenSearchPack" {
+		t.Fatalf("expected searchStickerSet fallback match, got rs=%+v err=%v", rs, err)
+	}
+
+	tmpFile := filepath.Join(t.TempDir(), "upstream_bot_token.txt")
+	if err := os.WriteFile(tmpFile, []byte("  123456:TEST_TOKEN_FROM_FILE \r\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	b.SetTokenFile(tmpFile)
+	if got := b.effectiveBotToken(); got != "123456:TEST_TOKEN_FROM_FILE" {
+		t.Fatalf("effectiveBotToken = %q, want %q", got, "123456:TEST_TOKEN_FROM_FILE")
 	}
 }

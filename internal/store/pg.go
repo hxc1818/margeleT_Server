@@ -119,11 +119,11 @@ func (s *Store) SaveAuthKey(ctx context.Context, authKeyID int64, authKey []byte
 func (s *Store) GetAuthKey(ctx context.Context, authKeyID int64) (*session.AuthKeyRecord, error) {
 	var rec session.AuthKeyRecord
 	err := s.pool.QueryRow(ctx, `
-		SELECT auth_key_id, auth_key, user_id, layer, device_model, system_version, app_version, lang_code
+		SELECT auth_key_id, auth_key, user_id, layer, device_model, system_version, app_version, lang_pack, lang_code
 		FROM auth_keys WHERE auth_key_id = $1
 	`, authKeyID).Scan(
 		&rec.AuthKeyID, &rec.AuthKey, &rec.UserID, &rec.Layer,
-		&rec.DeviceModel, &rec.SystemVersion, &rec.AppVersion, &rec.LangCode,
+		&rec.DeviceModel, &rec.SystemVersion, &rec.AppVersion, &rec.LangPack, &rec.LangCode,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -189,17 +189,18 @@ func (s *Store) GetSalts(ctx context.Context, authKeyID int64, limit int) (int64
 }
 
 // UpdateAuthKeyMeta updates layer and device info for an auth key.
-func (s *Store) UpdateAuthKeyMeta(ctx context.Context, authKeyID int64, layer int32, deviceModel, systemVersion, appVersion, langCode string) error {
+func (s *Store) UpdateAuthKeyMeta(ctx context.Context, authKeyID int64, layer int32, deviceModel, systemVersion, appVersion, langPack, langCode string) error {
 	_, err := s.pool.Exec(ctx, `
 		UPDATE auth_keys
 		SET layer = CASE WHEN $2 > 0 THEN $2 ELSE layer END,
 		    device_model = CASE WHEN $3 <> '' THEN $3 ELSE device_model END,
 		    system_version = CASE WHEN $4 <> '' THEN $4 ELSE system_version END,
 		    app_version = CASE WHEN $5 <> '' THEN $5 ELSE app_version END,
-		    lang_code = CASE WHEN $6 <> '' THEN $6 ELSE lang_code END,
+		    lang_pack = CASE WHEN $6 <> '' THEN $6 ELSE lang_pack END,
+		    lang_code = CASE WHEN $7 <> '' THEN $7 ELSE lang_code END,
 		    active_at = NOW()
 		WHERE auth_key_id = $1
-	`, authKeyID, layer, deviceModel, systemVersion, appVersion, langCode)
+	`, authKeyID, layer, deviceModel, systemVersion, appVersion, langPack, langCode)
 	return err
 }
 

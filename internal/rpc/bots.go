@@ -646,6 +646,13 @@ func (r *Router) handleBotMessageDelivery(ctx context.Context, senderID int64, t
 		}
 	case "stickers":
 		reply = "Stickers Bot ready! Use stickers.* RPCs or send sticker packs directly."
+	case "wallet":
+		if w, werr := r.store.EnsureWallet(ctx, senderID); werr == nil && w != nil {
+			gramAmt := float64(w.BalanceNano) / 1e9
+			reply = fmt.Sprintf("GRAM Wallet ready!\nAddress: %s\nBalance: %.2f GRAM\nRate: $%.2f USD/GRAM", w.Address, gramAmt, GramUSDRate)
+		} else {
+			reply = "GRAM Wallet ready! Open Wallet in the menu or use @wallet."
+		}
 	case "premiumbot":
 		months := int32(12)
 		amount := int64(3599)

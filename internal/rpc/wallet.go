@@ -70,7 +70,6 @@ type walletExportEntry struct {
 	userID    int64
 	mnemonic  string
 	shares    [3][]byte
-	dcAssign  map[[2]int64]int
 	nextDC    int
 	expiresAt time.Time
 }
@@ -324,11 +323,11 @@ func (r *Router) walletExportSecretPhrase(ctx context.Context, sc *session.Sessi
 		userID:    uid,
 		mnemonic:  w.Mnemonic,
 		shares:    [3][]byte{parts[0], parts[1], parts[2]},
-		dcAssign:  make(map[[2]int64]int),
 		expiresAt: now.Add(5 * time.Minute),
 	}
 	walletExportMu.Unlock()
 
+	r.logger.Printf("[WALLET] exportSecretPhrase uid=%d addr=%s backup=%v canExport=%v token=%s", uid, w.Address, w.BackupEnabled, true, token)
 	return &tl.WalletSecretPhraseParts{
 		Token: token,
 		Dcs:   []int32{1, 2, 3},
@@ -342,30 +341,30 @@ func (r *Router) walletFetchEncryptedSecretPhrasePart(_ context.Context, sc *ses
 	}
 	in := req.(*tl.WalletFetchEncryptedSecretPhrasePartRequest)
 	if len(in.PublicKey) != ed25519.PublicKeySize {
+		r.logger.Printf("[WALLET] fetchEncryptedSecretPhrasePart invalid pubkey len=%d uid=%d", len(in.PublicKey), uid)
 		return nil, &session.RPCError{Code: 400, Message: "PUBLIC_KEY_INVALID"}
 	}
 	walletExportMu.Lock()
 	entry, ok := walletExports[in.Token]
 	var share []byte
+	var idx int
 	valid := ok && entry != nil && entry.userID == uid && !time.Now().After(entry.expiresAt)
 	if valid {
-		sessKey := [2]int64{sc.AuthKeyID, sc.SessionID}
-		idx, assigned := entry.dcAssign[sessKey]
-		if !assigned {
-			idx = entry.nextDC % 3
-			entry.dcAssign[sessKey] = idx
-			entry.nextDC++
-		}
+		idx = entry.nextDC % len(entry.shares)
+		entry.nextDC++
 		share = entry.shares[idx]
 	}
 	walletExportMu.Unlock()
 	if !valid || len(share) == 0 {
+		r.logger.Printf("[WALLET] fetchEncryptedSecretPhrasePart invalid token uid=%d ok=%v", uid, ok)
 		return nil, &session.RPCError{Code: 400, Message: "TOKEN_INVALID"}
 	}
 	sealed, err := store.SealWalletPhrasePart(in.PublicKey, share)
 	if err != nil {
+		r.logger.Printf("[WALLET] fetchEncryptedSecretPhrasePart seal error uid=%d err=%v", uid, err)
 		return nil, &session.RPCError{Code: 400, Message: "PUBLIC_KEY_INVALID"}
 	}
+	r.logger.Printf("[WALLET] fetchEncryptedSecretPhrasePart uid=%d auth=%d sess=%d partIdx=%d token=%s", uid, sc.AuthKeyID, sc.SessionID, idx, in.Token)
 	return &tl.WalletEncryptedSecretPhrasePart{Data: sealed}, nil
 }
 
@@ -619,6 +618,7 @@ func (r *Router) walletSendTransfer(ctx context.Context, sc *session.SessionCont
 		}
 	}
 
+	r.logger.Printf("[WALLET] sendTransfer ok uid=%d target=%d dest=%q amt=%d bodyHash=%q", uid, effTargetID, destUQ, amount, bodyHash)
 	return &tl.Updates{Updates: updates, Users: users, Date: nowSec}, nil
 }
 
@@ -965,6 +965,7 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 	if in.Query != nil {
 		qStr = strings.TrimPrefix(*in.Query, "?")
 	}
+	r.logger.Printf("[WALLET] toncenter ep=%q query=%q uid=%d", ep, qStr, uid)
 	q, _ := url.ParseQuery(qStr)
 
 	var payloadMap map[string]any
@@ -1033,7 +1034,8 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 			_, _, codeHashB64, dataHashB64 := walletAccountCodeData(rw)
 			addToAddressBook(book, rw.Address)
 			ws = append(ws, map[string]any{
-				"address":               rw.Address,
+				"address":               upperRawTONAddress(rw.Address),
+				"is_wallet":             rw.UserID != 0,
 				"balance":               strconv.FormatInt(rw.BalanceNano, 10),
 				"status":                st,
 				"wallet_type":           "wallet",
@@ -1045,7 +1047,7 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 				"last_transaction_hash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
 			})
 		}
-		resp = map[string]any{"wallets": ws, "address_book": book}
+		resp = map[string]any{"wallets": ws, "address_book": book, "metadata": map[string]any{}}
 	case strings.Contains(ep, "accountstates"):
 		accts := make([]map[string]any, 0, len(resolvedWallets))
 		book := map[string]any{}
@@ -1057,7 +1059,7 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 			codeB64, dataB64, codeHashB64, dataHashB64 := walletAccountCodeData(rw)
 			addToAddressBook(book, rw.Address)
 			accts = append(accts, map[string]any{
-				"address":               rw.Address,
+				"address":               upperRawTONAddress(rw.Address),
 				"account_state_hash":    "0000000000000000000000000000000000000000000000000000000000000000",
 				"balance":               strconv.FormatInt(rw.BalanceNano, 10),
 				"status":                st,
@@ -1069,7 +1071,7 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 				"last_transaction_hash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
 			})
 		}
-		resp = map[string]any{"accounts": accts, "address_book": book}
+		resp = map[string]any{"accounts": accts, "address_book": book, "metadata": map[string]any{}}
 	case strings.Contains(ep, "walletinformation"):
 		resp = map[string]any{
 			"ok": true,

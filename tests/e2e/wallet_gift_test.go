@@ -217,8 +217,14 @@ func TestWalletAndGiftModulesEndToEnd(t *testing.T) {
 	_ = json.Unmarshal([]byte(tcWSObj.(*tl.ToncenterApiResponse).Response.(*tl.DataJSON).Data), &tcWS)
 	walletsArr := tcWS["wallets"].([]any)
 	wEntry := walletsArr[0].(map[string]any)
-	if wEntry["address"] != wB1.Address || wEntry["balance"] != fmt.Sprintf("%d", wB1.Balance) {
-		t.Fatalf("expected Bob walletState %s (%d), got %+v", wB1.Address, wB1.Balance, wEntry)
+	wantRawB, _, _ := store.NormalizeTONAddress(wB1.Address)
+	if idx := strings.IndexByte(wantRawB, ':'); idx >= 0 {
+		wantRawB = wantRawB[:idx+1] + strings.ToUpper(wantRawB[idx+1:])
+	}
+	bookMap, _ := tcWS["address_book"].(map[string]any)
+	bookEntry, _ := bookMap[wantRawB].(map[string]any)
+	if wEntry["address"] != wantRawB || wEntry["balance"] != fmt.Sprintf("%d", wB1.Balance) || bookEntry["user_friendly"] != wB1.Address {
+		t.Fatalf("expected Bob walletState %s (%s / %d), got entry=%+v book=%+v", wantRawB, wB1.Address, wB1.Balance, wEntry, bookEntry)
 	}
 
 	// 6. Toncenter walletStates queried for Alice shows incremented seqno=2

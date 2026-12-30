@@ -88,9 +88,20 @@ func (r *Router) syncRemoteStickerSet(ctx context.Context, rs *stickers.RemoteSe
 	return r.store.UpsertBridgedStickerSet(ctx, set, items, files)
 }
 
+func isSystemStickerSetShortName(short string) bool {
+	switch strings.ToLower(strings.TrimSpace(short)) {
+	case "giftspremium", "animatedemojies", "animatedemojianimations",
+		"emojigenericanimations", "emojidefaultstatuses", "emojidefaulttopicicons",
+		"emojichanneldefaultstatuses", "tongifts", "dice":
+		return true
+	default:
+		return false
+	}
+}
+
 func (r *Router) resolveStickerSetWithBridge(ctx context.Context, viewerID int64, iss tl.InputStickerSetClass) (*store.StickerSetRow, []store.StickerItemRow, error) {
 	setID, short := inputStickerSetID(iss)
-	if setID == store.Default3DStickerSetID || strings.EqualFold(short, store.Default3DStickerSetShortName) {
+	if setID == store.Default3DStickerSetID || strings.EqualFold(short, store.Default3DStickerSetShortName) || isSystemStickerSetShortName(short) {
 		return r.store.EnsureDefaultStickerSet(ctx, viewerID)
 	}
 	if setID == 0 && strings.TrimSpace(short) == "" {
@@ -341,24 +352,13 @@ func (r *Router) messagesGetStickerSetBridged(ctx context.Context, sc *session.S
 	}
 	ss, items, err := r.resolveStickerSetWithBridge(ctx, uid, in.Stickerset)
 	if err != nil || ss == nil {
-		if strings.TrimSpace(shortName) != "" {
-			effID := setID
-			if effID == 0 {
-				effID = stickers.StableSetID(shortName)
-			}
-			return &tl.MessagesStickerSet{
-				Set: &tl.StickerSet{
-					Id:         effID,
-					AccessHash: stickers.StableAccessHash(effID),
-					Title:      shortName,
-					ShortName:  shortName,
-					Hash:       1,
-				},
-			}, nil
-		}
 		return nil, &session.RPCError{Code: 400, Message: "STICKERSET_INVALID"}
 	}
-	return r.buildMessagesStickerSetTLBridged(ctx, uid, ss, items), nil
+	ssCopy := *ss
+	if isSystemStickerSetShortName(shortName) {
+		ssCopy.ShortName = strings.TrimSpace(shortName)
+	}
+	return r.buildMessagesStickerSetTLBridged(ctx, uid, &ssCopy, items), nil
 }
 
 func (r *Router) messagesInstallStickerSetBridged(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
