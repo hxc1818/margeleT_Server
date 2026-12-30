@@ -47,6 +47,9 @@ func (r *Router) stickerItemDocTL(ctx context.Context, docID int64, emoticon str
 	ref := []byte{1}
 	mime := "image/webp"
 	var sz int64
+	if rsf, err := r.store.GetRemoteStickerFile(ctx, docID); err == nil && rsf != nil {
+		return r.stickerItemDocTLWithMeta(ctx, docID, emoticon, setID, setAccessHash, rsf.IsEmoji, rsf)
+	}
 	if raw := starGiftStickerBytes(docID); len(raw) > 0 {
 		sz = int64(len(raw))
 	} else if f, err := r.store.GetFileByID(ctx, docID); err == nil && f != nil {
@@ -106,6 +109,17 @@ func (r *Router) buildMessagesStickerSetTL(ctx context.Context, viewerID int64, 
 	}
 }
 
+func extractStickerSetItem(item tl.InputStickerSetItemClass) (tl.InputDocumentClass, string, bool) {
+	switch si := item.(type) {
+	case *tl.InputStickerSetItem:
+		return si.Document, si.Emoji, true
+	case *tl.AndroidInputStickerSetItem:
+		return si.Document, si.Emoji, true
+	default:
+		return nil, "", false
+	}
+}
+
 func (r *Router) stickersCreateStickerSet(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
 	uid, err := requireAuth(sc)
 	if err != nil {
@@ -115,10 +129,10 @@ func (r *Router) stickersCreateStickerSet(ctx context.Context, sc *session.Sessi
 	var docIDs []int64
 	var emos []string
 	for _, item := range in.Stickers {
-		if si, ok := item.(*tl.InputStickerSetItem); ok {
-			if idoc, ok := si.Document.(*tl.InputDocument); ok {
+		if doc, emo, ok := extractStickerSetItem(item); ok {
+			if idoc, ok := doc.(*tl.InputDocument); ok {
 				docIDs = append(docIDs, idoc.Id)
-				emos = append(emos, si.Emoji)
+				emos = append(emos, emo)
 			}
 		}
 	}
@@ -140,15 +154,15 @@ func (r *Router) stickersAddStickerToSet(ctx context.Context, sc *session.Sessio
 	}
 	in := req.(*tl.StickersAddStickerToSetRequest)
 	setID, shortName := inputStickerSetID(in.Stickerset)
-	si, ok := in.Sticker.(*tl.InputStickerSetItem)
+	doc, emo, ok := extractStickerSetItem(in.Sticker)
 	if !ok {
 		return nil, &session.RPCError{Code: 400, Message: "STICKER_INVALID"}
 	}
-	docID := inputDocID(si.Document)
+	docID := inputDocID(doc)
 	if docID == 0 {
 		return nil, &session.RPCError{Code: 400, Message: "STICKER_INVALID"}
 	}
-	ss, items, err := r.store.AddStickerToSet(ctx, uid, setID, shortName, docID, si.Emoji)
+	ss, items, err := r.store.AddStickerToSet(ctx, uid, setID, shortName, docID, emo)
 	if err != nil || ss == nil {
 		return nil, &session.RPCError{Code: 400, Message: "STICKERSET_INVALID"}
 	}
@@ -279,12 +293,12 @@ func (r *Router) stickersReplaceSticker(ctx context.Context, sc *session.Session
 	}
 	in := req.(*tl.StickersReplaceStickerRequest)
 	oldID := inputDocID(in.Sticker)
-	si, ok := in.NewSticker.(*tl.InputStickerSetItem)
+	doc, emo, ok := extractStickerSetItem(in.NewSticker)
 	if !ok {
 		return nil, &session.RPCError{Code: 400, Message: "STICKER_INVALID"}
 	}
-	newID := inputDocID(si.Document)
-	ss, items, err := r.store.ReplaceStickerInSet(ctx, uid, oldID, newID, si.Emoji)
+	newID := inputDocID(doc)
+	ss, items, err := r.store.ReplaceStickerInSet(ctx, uid, oldID, newID, emo)
 	if err != nil || ss == nil {
 		return nil, &session.RPCError{Code: 400, Message: "STICKERSET_INVALID"}
 	}

@@ -531,11 +531,13 @@ func (r *Router) walletSendTransfer(ctx context.Context, sc *session.SessionCont
 	in := req.(*tl.WalletSendTransferRequest)
 	targetID, _ := resolveInputUserID(sc, in.UserId)
 
-	destUQ, amount, msgHash, parsed := store.ParseTONTransferBOC(in.DataNormal)
+	destUQ, amount, _, parsed := store.ParseTONTransferBOC(in.DataNormal)
+	bodyHash, _ := store.ComputeTONMessageBodyHashB64(in.DataNormal)
 	if !parsed && len(in.DataNormal) == 8 {
 		amount = int64(binary.BigEndian.Uint64(in.DataNormal))
 	}
 	if amount <= 0 {
+		r.logger.Printf("[WALLET] sendTransfer invalid amount uid=%d target=%d bocLen=%d parsed=%v", uid, targetID, len(in.DataNormal), parsed)
 		return nil, &session.RPCError{Code: 400, Message: "AMOUNT_INVALID"}
 	}
 
@@ -544,13 +546,15 @@ func (r *Router) walletSendTransfer(ctx context.Context, sc *session.SessionCont
 	var txErr error
 	switch {
 	case targetID != 0:
-		txRow, txErr = r.store.TransferWalletFunds(ctx, uid, targetID, amount, defaultFee, "transfer", msgHash)
+		txRow, txErr = r.store.TransferWalletFunds(ctx, uid, targetID, amount, defaultFee, "transfer", bodyHash)
 	case destUQ != "":
-		txRow, txErr = r.store.TransferWalletByAddress(ctx, uid, destUQ, amount, defaultFee, "transfer", msgHash)
+		txRow, txErr = r.store.TransferWalletByAddress(ctx, uid, destUQ, amount, defaultFee, "transfer", bodyHash)
 	default:
+		r.logger.Printf("[WALLET] sendTransfer missing recipient uid=%d dest=%q amt=%d", uid, destUQ, amount)
 		return nil, &session.RPCError{Code: 400, Message: "PEER_ID_INVALID"}
 	}
 	if txErr != nil {
+		r.logger.Printf("[WALLET] sendTransfer failed uid=%d target=%d dest=%q amt=%d err=%v", uid, targetID, destUQ, amount, txErr)
 		return nil, walletErrToRPC(txErr)
 	}
 
@@ -1106,12 +1110,16 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 		}
 	case strings.Contains(ep, "emulatetrace"):
 		txHash := base64.StdEncoding.EncodeToString([]byte(randomHex(16)))
+		inMsgBodyHash := txHash
 		var parsedDestUQ string
 		var parsedAmt int64
 		if bocStr, ok := payloadMap["boc"].(string); ok && strings.TrimSpace(bocStr) != "" {
 			if b, berr := base64.StdEncoding.DecodeString(strings.TrimSpace(bocStr)); berr == nil && len(b) > 0 {
 				sum := sha256.Sum256(b)
 				txHash = base64.StdEncoding.EncodeToString(sum[:])
+				if bh, okBH := store.ComputeTONMessageBodyHashB64(b); okBH && bh != "" {
+					inMsgBodyHash = bh
+				}
 				if dq, amt, _, found := store.ParseTONTransferBOC(b); found {
 					parsedDestUQ = dq
 					parsedAmt = amt
@@ -1119,6 +1127,7 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 			}
 		}
 		rawUpper := upperRawTONAddress(addr)
+		_, _, codeHashB64, dataHashB64 := walletAccountCodeData(primaryW)
 		book := map[string]any{}
 		if addr != "" {
 			_, uq, ok := store.NormalizeTONAddress(addr)
@@ -1126,6 +1135,22 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 				uq = addr
 			}
 			book[rawUpper] = map[string]any{"user_friendly": uq}
+		}
+		inMsgObj := map[string]any{
+			"hash":          inMsgBodyHash,
+			"source":        nil,
+			"destination":   rawUpper,
+			"value":         nil,
+			"fwd_fee":       nil,
+			"ihr_fee":       nil,
+			"created_lt":    nil,
+			"created_at":    strconv.FormatInt(now, 10),
+			"opcode":        "0xfbba99c8",
+			"ihr_disabled":  nil,
+			"bounce":        nil,
+			"bounced":       nil,
+			"import_fee":    "0",
+			"message_content": map[string]any{"hash": inMsgBodyHash, "body": "", "decoded": nil},
 		}
 		outMsgs := []any{}
 		afterBal := bal
@@ -1149,43 +1174,78 @@ func (r *Router) toncenterPerformApiRequest(ctx context.Context, sc *session.Ses
 				"bounce":      true,
 			})
 		}
+		zeroB64 := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 		resp = map[string]any{
 			"mc_block_seqno":     42000000,
 			"transactions_order": []any{txHash},
 			"trace": map[string]any{
 				"tx_hash":  txHash,
-				"in_msg":   nil,
+				"in_msg":   inMsgObj,
 				"children": []any{},
 			},
 			"transactions": map[string]any{
 				txHash: map[string]any{
-					"account":    rawUpper,
-					"hash":       txHash,
-					"lt":         strconv.FormatInt(now, 10),
-					"now":        now,
-					"total_fees": "5000000",
-					"in_msg":     nil,
-					"out_msgs":   outMsgs,
+					"account":       rawUpper,
+					"hash":          txHash,
+					"lt":            strconv.FormatInt(now, 10),
+					"now":           now,
+					"total_fees":    "5000000",
+					"orig_status":   status,
+					"end_status":    status,
+					"prev_trans_hash": zeroB64,
+					"prev_trans_lt":   strconv.FormatInt(now-1, 10),
+					"in_msg":        inMsgObj,
+					"out_msgs":      outMsgs,
 					"account_state_before": map[string]any{
+						"hash":           zeroB64,
 						"balance":        balStr,
 						"account_status": status,
+						"frozen_hash":    nil,
+						"code_hash":      codeHashB64,
+						"data_hash":      dataHashB64,
 					},
 					"account_state_after": map[string]any{
+						"hash":           zeroB64,
 						"balance":        strconv.FormatInt(afterBal, 10),
 						"account_status": status,
+						"frozen_hash":    nil,
+						"code_hash":      codeHashB64,
+						"data_hash":      dataHashB64,
 					},
 					"description": map[string]any{
-						"type":    "ord",
-						"aborted": false,
+						"type":         "ord",
+						"aborted":      false,
+						"destroyed":    false,
+						"credit_first": true,
+						"storage_ph": map[string]any{
+							"storage_fees_collected": "1000",
+							"status_change":          "unchanged",
+						},
 						"compute_ph": map[string]any{
-							"type":      "vm",
-							"success":   true,
-							"exit_code": 0,
+							"skipped":          false,
+							"success":          true,
+							"msg_state_used":   false,
+							"account_activated": false,
+							"gas_fees":         "2500000",
+							"gas_used":         "2500",
+							"gas_limit":        "100000",
+							"gas_credit":       "10000",
+							"mode":             0,
+							"exit_code":        0,
+							"vm_steps":         32,
 						},
 						"action": map[string]any{
-							"success":     true,
-							"valid":       true,
-							"result_code": 0,
+							"success":          true,
+							"valid":            true,
+							"no_funds":         false,
+							"status_change":    "unchanged",
+							"total_fwd_fees":   "200000",
+							"total_action_fees": "100000",
+							"result_code":      0,
+							"tot_actions":      len(outMsgs),
+							"spec_actions":     0,
+							"skipped_actions":  0,
+							"msgs_created":     len(outMsgs),
 						},
 					},
 				},

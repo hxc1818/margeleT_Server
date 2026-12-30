@@ -58,18 +58,20 @@ func (r *Router) userToTL(ctx context.Context, u *store.UserRow, viewerID int64)
 	}
 }
 
-func (r *Router) chatToTL(c *store.ChatRow, count int32) tl.ChatClass {
+func (r *Router) chatToTL(c *store.ChatRow, count int32, viewerID int64) tl.ChatClass {
 	if c == nil {
 		return &tl.ChatEmpty{Id: 0}
 	}
 	return &tl.Chat{
-		Id:                c.ID,
-		Title:             c.Title,
-		Photo:             &tl.ChatPhotoEmpty{},
-		ParticipantsCount: count,
-		Date:              int32(c.Date.Unix()),
-		Version:           c.Version,
-		Deactivated:       c.Deactivated,
+		Creator:             viewerID != 0 && c.CreatorID == viewerID,
+		Deactivated:         c.Deactivated,
+		Id:                  c.ID,
+		Title:               c.Title,
+		Photo:               &tl.ChatPhotoEmpty{},
+		ParticipantsCount:   count,
+		Date:                int32(c.Date.Unix()),
+		Version:             c.Version,
+		DefaultBannedRights: &tl.ChatBannedRights{},
 	}
 }
 
@@ -121,30 +123,283 @@ func resolveInputChannelID(ch tl.InputChannelClass) (int64, error) {
 	}
 }
 
-func (r *Router) channelMessageToTL(m store.ChannelMessageRow, ch *store.ChannelRow) tl.MessageClass {
+func encodeEntities(entities *[]tl.MessageEntityClass) []byte {
+	if entities == nil || len(*entities) == 0 {
+		return nil
+	}
+	encoded := make([]string, 0, len(*entities))
+	for _, ent := range *entities {
+		if ent == nil {
+			continue
+		}
+		if raw, err := tl.Marshal(ent); err == nil && len(raw) > 0 {
+			encoded = append(encoded, base64.StdEncoding.EncodeToString(raw))
+		}
+	}
+	if len(encoded) == 0 {
+		return nil
+	}
+	b, _ := json.Marshal(encoded)
+	return b
+}
+
+func decodeStoredEntities(entitiesJSON []byte) *[]tl.MessageEntityClass {
+	if len(entitiesJSON) == 0 || string(entitiesJSON) == "[]" {
+		return nil
+	}
+	var encoded []string
+	if err := json.Unmarshal(entitiesJSON, &encoded); err != nil || len(encoded) == 0 {
+		return nil
+	}
+	out := make([]tl.MessageEntityClass, 0, len(encoded))
+	for _, s := range encoded {
+		raw, err := base64.StdEncoding.DecodeString(s)
+		if err != nil {
+			continue
+		}
+		obj, err := tl.Unmarshal(raw)
+		if err != nil {
+			continue
+		}
+		if ent, ok := obj.(tl.MessageEntityClass); ok {
+			out = append(out, ent)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return &out
+}
+
+func decodeStoredMediaAndService(mediaType string, mediaJSON []byte) (tl.MessageActionClass, tl.MessageMediaClass) {
+	if mediaType == "service" {
+		var svc struct {
+			ActionTL string `json:"action_tl"`
+		}
+		if err := json.Unmarshal(mediaJSON, &svc); err == nil && svc.ActionTL != "" {
+			if raw, derr := base64.StdEncoding.DecodeString(svc.ActionTL); derr == nil {
+				if obj, uerr := tl.Unmarshal(raw); uerr == nil {
+					if act, ok := obj.(tl.MessageActionClass); ok {
+						return act, nil
+					}
+				}
+			}
+		}
+		return nil, nil
+	}
+
+	var meta storedMediaMeta
+	if err := json.Unmarshal(mediaJSON, &meta); err != nil && mediaType != "dice" {
+		return nil, nil
+	}
+	switch mediaType {
+	case "photo":
+		if meta.FileID == 0 {
+			return nil, nil
+		}
+		w, h := meta.Width, meta.Height
+		if w <= 0 {
+			w = 800
+		}
+		if h <= 0 {
+			h = 600
+		}
+		return nil, &tl.MessageMediaPhoto{
+			Photo: &tl.Photo{
+				Id:            meta.FileID,
+				AccessHash:    meta.AccessHash,
+				FileReference: meta.FileRef,
+				Date:          meta.Date,
+				Sizes:         []tl.PhotoSizeClass{&tl.PhotoSize{Type: "x", W: w, H: h, Size: int32(meta.Size)}},
+				DcId:          meta.DCID,
+			},
+		}
+	case "document":
+		if meta.FileID == 0 {
+			return nil, nil
+		}
+		var attrs []tl.DocumentAttributeClass
+		for _, aStr := range meta.AttributesTL {
+			if raw, derr := base64.StdEncoding.DecodeString(aStr); derr == nil {
+				if obj, uerr := tl.Unmarshal(raw); uerr == nil {
+					if attr, ok := obj.(tl.DocumentAttributeClass); ok {
+						attrs = append(attrs, attr)
+					}
+				}
+			}
+		}
+		if len(attrs) == 0 && meta.FileName != "" {
+			attrs = append(attrs, &tl.DocumentAttributeFilename{FileName: meta.FileName})
+		}
+		var thumbs *[]tl.PhotoSizeClass
+		if meta.HasThumb {
+			tw, th := meta.ThumbWidth, meta.ThumbHeight
+			if tw <= 0 {
+				tw = 128
+			}
+			if th <= 0 {
+				th = 128
+			}
+			tSlice := []tl.PhotoSizeClass{&tl.PhotoSize{Type: "m", W: tw, H: th, Size: 512}}
+			thumbs = &tSlice
+		}
+		return nil, &tl.MessageMediaDocument{
+			Document: &tl.Document{
+				Id:            meta.FileID,
+				AccessHash:    meta.AccessHash,
+				FileReference: meta.FileRef,
+				Date:          meta.Date,
+				MimeType:      meta.MimeType,
+				Size:          meta.Size,
+				Thumbs:        thumbs,
+				DcId:          meta.DCID,
+				Attributes:    attrs,
+			},
+		}
+	case "poll":
+		if meta.PollID == 0 {
+			return nil, nil
+		}
+		ans := make([]tl.PollAnswerClass, 0, len(meta.PollAnswers))
+		for _, o := range meta.PollAnswers {
+			ans = append(ans, &tl.PollAnswer{
+				Text:   &tl.TextWithEntities{Text: o.Text},
+				Option: o.Option,
+			})
+		}
+		return nil, &tl.MessageMediaPoll{
+			Poll: &tl.Poll{
+				Id:             meta.PollID,
+				MultipleChoice: meta.PollMulti,
+				Quiz:           meta.PollQuiz,
+				Question:       &tl.TextWithEntities{Text: meta.PollQuestion},
+				Answers:        ans,
+			},
+			Results: &tl.PollResults{TotalVoters: tl.Ptr(int32(0))},
+		}
+	case "invoice":
+		if meta.InvoiceTitle == "" {
+			return nil, nil
+		}
+		return nil, &tl.MessageMediaInvoice{
+			Title:       meta.InvoiceTitle,
+			Description: meta.InvoiceDesc,
+			Currency:    meta.InvoiceCurrency,
+			TotalAmount: meta.InvoiceAmount,
+			StartParam:  meta.InvoiceStartParam,
+		}
+	case "dice":
+		emo := meta.DiceEmoticon
+		if emo == "" {
+			emo = "🎲"
+		}
+		val := meta.DiceValue
+		if val <= 0 {
+			val = 6
+		}
+		return nil, &tl.MessageMediaDice{
+			Value:    val,
+			Emoticon: emo,
+		}
+	case "geo":
+		return nil, &tl.MessageMediaGeo{
+			Geo: &tl.GeoPoint{Lat: meta.GeoLat, Long: meta.GeoLong, AccessHash: 1},
+		}
+	case "venue":
+		return nil, &tl.MessageMediaVenue{
+			Geo:       &tl.GeoPoint{Lat: meta.GeoLat, Long: meta.GeoLong, AccessHash: 1},
+			Title:     meta.VenueTitle,
+			Address:   meta.VenueAddr,
+			Provider:  meta.VenueProv,
+			VenueId:   meta.VenueID,
+			VenueType: meta.VenueType,
+		}
+	case "contact":
+		return nil, &tl.MessageMediaContact{
+			PhoneNumber: meta.ContactPhone,
+			FirstName:   meta.ContactFirst,
+			LastName:    meta.ContactLast,
+			Vcard:       meta.ContactVcard,
+			UserId:      meta.ContactUID,
+		}
+	}
+	return nil, nil
+}
+
+func buildTLMessage(
+	id int32,
+	out, pinned, post bool,
+	fromID, peerID tl.PeerClass,
+	replyToMsgID int32,
+	date time.Time,
+	editDate *time.Time,
+	text, mediaType string,
+	mediaJSON, entitiesJSON []byte,
+	views, forwards *int32,
+) tl.MessageClass {
+	if act, media := decodeStoredMediaAndService(mediaType, mediaJSON); act != nil {
+		var replyTo tl.MessageReplyHeaderClass
+		if replyToMsgID > 0 {
+			replyTo = &tl.MessageReplyHeader{ReplyToMsgId: tl.Ptr(replyToMsgID)}
+		}
+		return &tl.MessageService{
+			Out:     out,
+			Post:    post,
+			Id:      id,
+			FromId:  fromID,
+			PeerId:  peerID,
+			ReplyTo: replyTo,
+			Date:    int32(date.Unix()),
+			Action:  act,
+		}
+	} else {
+		var editDatePtr *int32
+		if editDate != nil {
+			editDatePtr = tl.Ptr(int32(editDate.Unix()))
+		}
+		var replyTo tl.MessageReplyHeaderClass
+		if replyToMsgID > 0 {
+			replyTo = &tl.MessageReplyHeader{ReplyToMsgId: tl.Ptr(replyToMsgID)}
+		}
+		return &tl.Message{
+			Out:      out,
+			Post:     post,
+			Pinned:   pinned,
+			Id:       id,
+			FromId:   fromID,
+			PeerId:   peerID,
+			ReplyTo:  replyTo,
+			Date:     int32(date.Unix()),
+			Message:  text,
+			Media:    media,
+			Entities: decodeStoredEntities(entitiesJSON),
+			EditDate: editDatePtr,
+			Views:    views,
+			Forwards: forwards,
+		}
+	}
+}
+
+func (r *Router) channelMessageToTL(m store.ChannelMessageRow, ch *store.ChannelRow, viewerID int64) tl.MessageClass {
 	var fromID tl.PeerClass
 	if m.FromID != 0 {
 		fromID = &tl.PeerUser{UserId: m.FromID}
 	} else {
 		fromID = &tl.PeerChannel{ChannelId: m.ChannelID}
 	}
-	var replyTo tl.MessageReplyHeaderClass
-	if m.ReplyToMsgID > 0 {
-		replyTo = &tl.MessageReplyHeader{ReplyToMsgId: tl.Ptr(m.ReplyToMsgID)}
-	}
 	isPost := ch != nil && ch.Broadcast
-	return &tl.Message{
-		Post:     isPost,
-		Pinned:   m.Pinned,
-		Id:       m.MsgID,
-		FromId:   fromID,
-		PeerId:   &tl.PeerChannel{ChannelId: m.ChannelID},
-		ReplyTo:  replyTo,
-		Date:     int32(m.Date.Unix()),
-		Message:  m.Message,
-		Views:    tl.Ptr(m.Views),
-		Forwards: tl.Ptr(m.Forwards),
+	out := viewerID != 0 && m.FromID == viewerID && !isPost
+	var chFrom tl.PeerClass = fromID
+	if isPost {
+		chFrom = nil
 	}
+	return buildTLMessage(
+		m.MsgID, out, m.Pinned, isPost,
+		chFrom, &tl.PeerChannel{ChannelId: m.ChannelID},
+		m.ReplyToMsgID, m.Date, m.EditDate,
+		m.Message, m.MediaType, m.MediaJSON, m.EntitiesJSON,
+		tl.Ptr(m.Views), tl.Ptr(m.Forwards),
+	)
 }
 
 func peerToTL(peerType int16, peerID int64) tl.PeerClass {
@@ -217,6 +472,24 @@ type storedMediaMeta struct {
 	InvoiceAmount     int64              `json:"invoice_amount,omitempty"`
 	InvoiceStartParam string             `json:"invoice_start_param,omitempty"`
 	InvoiceMonths     int32              `json:"invoice_months,omitempty"`
+	AttributesTL      []string           `json:"attributes_tl,omitempty"`
+	HasThumb          bool               `json:"has_thumb,omitempty"`
+	ThumbWidth        int32              `json:"thumb_w,omitempty"`
+	ThumbHeight       int32              `json:"thumb_h,omitempty"`
+	DiceEmoticon      string             `json:"dice_emoticon,omitempty"`
+	DiceValue         int32              `json:"dice_value,omitempty"`
+	GeoLat            float64            `json:"geo_lat,omitempty"`
+	GeoLong           float64            `json:"geo_long,omitempty"`
+	VenueTitle        string             `json:"venue_title,omitempty"`
+	VenueAddr         string             `json:"venue_addr,omitempty"`
+	VenueProv         string             `json:"venue_prov,omitempty"`
+	VenueID           string             `json:"venue_id,omitempty"`
+	VenueType         string             `json:"venue_type,omitempty"`
+	ContactPhone      string             `json:"contact_phone,omitempty"`
+	ContactFirst      string             `json:"contact_first,omitempty"`
+	ContactLast       string             `json:"contact_last,omitempty"`
+	ContactVcard      string             `json:"contact_vcard,omitempty"`
+	ContactUID        int64              `json:"contact_uid,omitempty"`
 }
 
 func fileRowToPhoto(f *store.FileRow) *tl.Photo {
@@ -274,118 +547,13 @@ func (r *Router) messageRowToTL(m store.MessageRow) tl.MessageClass {
 	if m.FromID != 0 {
 		fromID = &tl.PeerUser{UserId: m.FromID}
 	}
-	if m.MediaType == "service" {
-		var svc struct {
-			ActionTL string `json:"action_tl"`
-		}
-		if err := json.Unmarshal(m.MediaJSON, &svc); err == nil && svc.ActionTL != "" {
-			if raw, derr := base64.StdEncoding.DecodeString(svc.ActionTL); derr == nil {
-				if obj, uerr := tl.Unmarshal(raw); uerr == nil {
-					if act, ok := obj.(tl.MessageActionClass); ok {
-						return &tl.MessageService{
-							Out:    m.Out,
-							Id:     m.MsgID,
-							FromId: fromID,
-							PeerId: peerToTL(m.PeerType, m.PeerID),
-							Date:   int32(m.Date.Unix()),
-							Action: act,
-						}
-					}
-				}
-			}
-		}
-	}
-
-	var media tl.MessageMediaClass
-	if m.MediaType == "photo" {
-		var meta storedMediaMeta
-		if err := json.Unmarshal(m.MediaJSON, &meta); err == nil && meta.FileID != 0 {
-			media = &tl.MessageMediaPhoto{
-				Photo: &tl.Photo{
-					Id:            meta.FileID,
-					AccessHash:    meta.AccessHash,
-					FileReference: meta.FileRef,
-					Date:          meta.Date,
-					Sizes:         []tl.PhotoSizeClass{&tl.PhotoSize{Type: "x", W: meta.Width, H: meta.Height, Size: int32(meta.Size)}},
-					DcId:          meta.DCID,
-				},
-			}
-		}
-	} else if m.MediaType == "document" {
-		var meta storedMediaMeta
-		if err := json.Unmarshal(m.MediaJSON, &meta); err == nil && meta.FileID != 0 {
-			var attrs []tl.DocumentAttributeClass
-			if meta.FileName != "" {
-				attrs = append(attrs, &tl.DocumentAttributeFilename{FileName: meta.FileName})
-			}
-			media = &tl.MessageMediaDocument{
-				Document: &tl.Document{
-					Id:            meta.FileID,
-					AccessHash:    meta.AccessHash,
-					FileReference: meta.FileRef,
-					Date:          meta.Date,
-					MimeType:      meta.MimeType,
-					Size:          meta.Size,
-					DcId:          meta.DCID,
-					Attributes:    attrs,
-				},
-			}
-		}
-	} else if m.MediaType == "poll" {
-		var meta storedMediaMeta
-		if err := json.Unmarshal(m.MediaJSON, &meta); err == nil && meta.PollID != 0 {
-			ans := make([]tl.PollAnswerClass, 0, len(meta.PollAnswers))
-			for _, o := range meta.PollAnswers {
-				ans = append(ans, &tl.PollAnswer{
-					Text:   &tl.TextWithEntities{Text: o.Text},
-					Option: o.Option,
-				})
-			}
-			media = &tl.MessageMediaPoll{
-				Poll: &tl.Poll{
-					Id:             meta.PollID,
-					MultipleChoice: meta.PollMulti,
-					Quiz:           meta.PollQuiz,
-					Question:       &tl.TextWithEntities{Text: meta.PollQuestion},
-					Answers:        ans,
-				},
-				Results: &tl.PollResults{TotalVoters: tl.Ptr(int32(0))},
-			}
-		}
-	} else if m.MediaType == "invoice" {
-		var meta storedMediaMeta
-		if err := json.Unmarshal(m.MediaJSON, &meta); err == nil && meta.InvoiceTitle != "" {
-			media = &tl.MessageMediaInvoice{
-				Title:       meta.InvoiceTitle,
-				Description: meta.InvoiceDesc,
-				Currency:    meta.InvoiceCurrency,
-				TotalAmount: meta.InvoiceAmount,
-				StartParam:  meta.InvoiceStartParam,
-			}
-		}
-	}
-
-	var editDate *int32
-	if m.EditDate != nil {
-		editDate = tl.Ptr(int32(m.EditDate.Unix()))
-	}
-
-	var replyTo tl.MessageReplyHeaderClass
-	if m.ReplyToMsgID > 0 {
-		replyTo = &tl.MessageReplyHeader{ReplyToMsgId: tl.Ptr(m.ReplyToMsgID)}
-	}
-
-	return &tl.Message{
-		Out:      m.Out,
-		Id:       m.MsgID,
-		FromId:   fromID,
-		PeerId:   peerToTL(m.PeerType, m.PeerID),
-		ReplyTo:  replyTo,
-		Date:     int32(m.Date.Unix()),
-		Message:  m.Message,
-		Media:    media,
-		EditDate: editDate,
-	}
+	return buildTLMessage(
+		m.MsgID, m.Out, false, false,
+		fromID, peerToTL(m.PeerType, m.PeerID),
+		m.ReplyToMsgID, m.Date, m.EditDate,
+		m.Message, m.MediaType, m.MediaJSON, m.EntitiesJSON,
+		nil, nil,
+	)
 }
 
 func defaultNotifySettings() *tl.PeerNotifySettings {

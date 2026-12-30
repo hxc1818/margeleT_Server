@@ -370,6 +370,12 @@ func (s *Server) handleEnvelope(
 	obj, err := tl.Unmarshal(payload)
 	if err != nil {
 		s.logger.Printf("mtproto decode inner payload failed (auth=%d): %v", sc.AuthKeyID, err)
+		if msgID != 0 && sendEncrypted != nil {
+			_ = sendEncrypted(&tl.RPCResult{
+				ReqMsgID: msgID,
+				Result:   &tl.RpcError{ErrorCode: 400, ErrorMessage: "METHOD_INVALID"},
+			}, true, true)
+		}
 		return
 	}
 	s.dispatchObject(ctx, sc, msgID, obj, sendEncrypted, onMeta)

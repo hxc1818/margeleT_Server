@@ -309,6 +309,9 @@ func (s *Store) PopDueScheduledMessages(ctx context.Context, limit int) ([]Messa
 // --- Pins, Chat Settings, Join Requests, Views, Read Receipts ---
 
 func (s *Store) SetMessagePinned(ctx context.Context, peerType int16, peerID int64, msgID int32, pinned bool) error {
+	if peerType == PeerTypeChannel {
+		_, _ = s.pool.Exec(ctx, `UPDATE channel_messages SET pinned = $3 WHERE channel_id = $1 AND msg_id = $2`, peerID, msgID, pinned)
+	}
 	if !pinned {
 		_, err := s.pool.Exec(ctx, `DELETE FROM pinned_messages WHERE peer_type = $1 AND peer_id = $2 AND msg_id = $3`, peerType, peerID, msgID)
 		return err
@@ -319,8 +322,38 @@ func (s *Store) SetMessagePinned(ctx context.Context, peerType int16, peerID int
 	return err
 }
 
+// SetMessagePinnedForOwner updates pinned state on pinned_messages and channel_messages.
+func (s *Store) SetMessagePinnedForOwner(ctx context.Context, _ int64, peerType int16, peerID int64, msgID int32, pinned bool) error {
+	return s.SetMessagePinned(ctx, peerType, peerID, msgID, pinned)
+}
+
+// ListPinnedMsgIDs returns the subset of msgIDs that are pinned for (peerType, peerID).
+func (s *Store) ListPinnedMsgIDs(ctx context.Context, peerType int16, peerID int64, msgIDs []int32) (map[int32]bool, error) {
+	out := make(map[int32]bool)
+	if peerID == 0 || len(msgIDs) == 0 {
+		return out, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT msg_id FROM pinned_messages WHERE peer_type = $1 AND peer_id = $2 AND msg_id = ANY($3)
+	`, peerType, peerID, msgIDs)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int32
+		if err := rows.Scan(&id); err == nil {
+			out[id] = true
+		}
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) UnpinAllMessages(ctx context.Context, peerType int16, peerID int64) (int32, error) {
 	tag, err := s.pool.Exec(ctx, `DELETE FROM pinned_messages WHERE peer_type = $1 AND peer_id = $2`, peerType, peerID)
+	if peerType == PeerTypeChannel {
+		_, _ = s.pool.Exec(ctx, `UPDATE channel_messages SET pinned = FALSE WHERE channel_id = $1 AND pinned = TRUE`, peerID)
+	}
 	return int32(tag.RowsAffected()), err
 }
 

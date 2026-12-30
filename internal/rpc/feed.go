@@ -65,7 +65,7 @@ func (r *Router) feedGetFeed(ctx context.Context, sc *session.SessionContext, _ 
 		chats = append(chats, r.channelToTL(ch, 1, true))
 		hist, _ := r.store.GetChannelHistory(ctx, ch.ID, 0, 10, 0, 0)
 		for _, hm := range hist {
-			msgs = append(msgs, r.channelMessageToTL(hm, ch))
+			msgs = append(msgs, r.channelMessageToTL(hm, ch, uid))
 			if len(msgs) >= 30 {
 				break
 			}

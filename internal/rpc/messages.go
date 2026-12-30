@@ -2,8 +2,11 @@ package rpc
 
 import (
 	"context"
+	cryptorand "crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/hxc1818/margeleT_Server/internal/store"
@@ -64,8 +67,8 @@ func (r *Router) registerMessages() {
 			},
 		}, nil
 	})
-	r.register(&tl.MessagesGetStickersRequest{}, r.messagesGetStickers)
-	r.register(&tl.MessagesGetAllStickersRequest{}, r.messagesGetAllStickers)
+	r.register(&tl.MessagesGetStickersRequest{}, r.messagesGetStickersBridged)
+	r.register(&tl.MessagesGetAllStickersRequest{}, r.messagesGetAllStickersBridged)
 	r.register(&tl.MessagesGetFavedStickersRequest{}, func(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
 		uid, err := requireAuth(sc)
 		if err != nil {
@@ -90,7 +93,7 @@ func (r *Router) registerMessages() {
 		}
 		return &tl.MessagesRecentStickers{Hash: int64(len(docs) + 1), Stickers: docs}, nil
 	})
-	r.register(&tl.MessagesGetStickerSetRequest{}, r.messagesGetStickerSet)
+	r.register(&tl.MessagesGetStickerSetRequest{}, r.messagesGetStickerSetBridged)
 	r.register(&tl.MessagesGetSavedGifsRequest{}, func(ctx context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {
 		uid, err := requireAuth(sc)
 		if err != nil {
@@ -103,9 +106,7 @@ func (r *Router) registerMessages() {
 		}
 		return &tl.MessagesSavedGifs{Hash: int64(len(docs) + 1), Gifs: docs}, nil
 	})
-	r.register(&tl.MessagesGetFeaturedStickersRequest{}, func(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
-		return &tl.MessagesFeaturedStickers{Hash: 1}, nil
-	})
+	r.register(&tl.MessagesGetFeaturedStickersRequest{}, r.messagesGetFeaturedStickersBridged)
 	r.register(&tl.MessagesGetAttachMenuBotsRequest{}, func(_ context.Context, _ *session.SessionContext, _ tl.Function) (tl.Object, error) {
 		return &tl.AttachMenuBots{Hash: 1}, nil
 	})
@@ -166,7 +167,7 @@ func (r *Router) collectPeersForMessages(ctx context.Context, viewerID int64, ms
 		cRows, _ := r.store.GetChatsByIDs(ctx, cIDs)
 		for _, c := range cRows {
 			parts, _ := r.store.GetChatParticipants(ctx, c.ID)
-			chats = append(chats, r.chatToTL(c, int32(len(parts))))
+			chats = append(chats, r.chatToTL(c, int32(len(parts)), viewerID))
 		}
 	}
 	if len(chSet) > 0 {
@@ -211,7 +212,7 @@ func (r *Router) messagesGetDialogs(ctx context.Context, sc *session.SessionCont
 				ch, _ := r.store.GetChannel(ctx, d.PeerID)
 				if chMsgs, err := r.store.GetChannelMessagesByIDs(ctx, d.PeerID, []int32{d.TopMessageID}); err == nil {
 					for _, cm := range chMsgs {
-						tlMsgs = append(tlMsgs, r.channelMessageToTL(cm, ch))
+						tlMsgs = append(tlMsgs, r.channelMessageToTL(cm, ch, uid))
 					}
 				}
 			}
@@ -268,7 +269,8 @@ func (r *Router) messagesGetPeerDialogs(ctx context.Context, sc *session.Session
 	}
 	var dialogs []tl.DialogClass
 	var msgIDs []int32
-	var extraU, extraC []int64
+	var tlMsgs []tl.MessageClass
+	var extraU, extraC, extraCh []int64
 	for _, idp := range in.Peers {
 		dp, ok := idp.(*tl.InputDialogPeer)
 		if !ok {
@@ -282,6 +284,8 @@ func (r *Router) messagesGetPeerDialogs(ctx context.Context, sc *session.Session
 			extraU = append(extraU, pid)
 		} else if pt == store.PeerTypeChat {
 			extraC = append(extraC, pid)
+		} else if pt == store.PeerTypeChannel {
+			extraCh = append(extraCh, pid)
 		}
 		d, exists := byKey[(int64(pt)<<56)^pid]
 		if !exists {
@@ -292,7 +296,16 @@ func (r *Router) messagesGetPeerDialogs(ctx context.Context, sc *session.Session
 			continue
 		}
 		if d.TopMessageID > 0 {
-			msgIDs = append(msgIDs, d.TopMessageID)
+			if pt == store.PeerTypeChannel {
+				ch, _ := r.store.GetChannel(ctx, pid)
+				if chMsgs, err := r.store.GetChannelMessagesByIDs(ctx, pid, []int32{d.TopMessageID}); err == nil {
+					for _, cm := range chMsgs {
+						tlMsgs = append(tlMsgs, r.channelMessageToTL(cm, ch, uid))
+					}
+				}
+			} else {
+				msgIDs = append(msgIDs, d.TopMessageID)
+			}
 		}
 		dialogs = append(dialogs, &tl.Dialog{
 			Pinned:          d.Pinned,
@@ -305,11 +318,10 @@ func (r *Router) messagesGetPeerDialogs(ctx context.Context, sc *session.Session
 		})
 	}
 	msgRows, _ := r.store.GetMessagesByIDs(ctx, uid, msgIDs)
-	tlMsgs := make([]tl.MessageClass, 0, len(msgRows))
 	for _, m := range msgRows {
 		tlMsgs = append(tlMsgs, r.messageRowToTL(m))
 	}
-	users, chats := r.collectPeersForMessages(ctx, uid, msgRows, extraU, extraC)
+	users, chats := r.collectPeersForMessages(ctx, uid, msgRows, extraU, extraC, extraCh...)
 	u, _ := r.store.GetUserByID(ctx, uid)
 	var pts, qts, seq int32
 	if u != nil {
@@ -346,11 +358,12 @@ func (r *Router) messagesGetHistory(ctx context.Context, sc *session.SessionCont
 		tlMsgs := make([]tl.MessageClass, 0, len(chMsgs))
 		uIDs := []int64{uid}
 		for _, m := range chMsgs {
-			tlMsgs = append(tlMsgs, r.channelMessageToTL(m, ch))
+			tlMsgs = append(tlMsgs, r.channelMessageToTL(m, ch, uid))
 			if m.FromID != 0 {
 				uIDs = append(uIDs, m.FromID)
 			}
 		}
+		r.hydrateMessageReactions(ctx, uid, tlMsgs)
 		uRows, _ := r.store.GetUsersByIDs(ctx, uIDs)
 		users := make([]tl.UserClass, 0, len(uRows))
 		for _, u := range uRows {
@@ -373,6 +386,7 @@ func (r *Router) messagesGetHistory(ctx context.Context, sc *session.SessionCont
 	for _, m := range rows {
 		tlMsgs = append(tlMsgs, r.messageRowToTL(m))
 	}
+	r.hydrateMessageReactions(ctx, uid, tlMsgs)
 	var extraU, extraC []int64
 	if pt == store.PeerTypeUser {
 		extraU = append(extraU, pid)
@@ -404,6 +418,7 @@ func (r *Router) messagesGetMessages(ctx context.Context, sc *session.SessionCon
 	for _, m := range rows {
 		tlMsgs = append(tlMsgs, r.messageRowToTL(m))
 	}
+	r.hydrateMessageReactions(ctx, uid, tlMsgs)
 	users, chats := r.collectPeersForMessages(ctx, uid, rows, nil, nil)
 	return &tl.MessagesMessages{
 		Messages: tlMsgs,
@@ -440,11 +455,13 @@ func (r *Router) messagesGetPeerSettings(ctx context.Context, sc *session.Sessio
 		}
 	case store.PeerTypeChat:
 		if c, err := r.store.GetChat(ctx, pid); err == nil && c != nil {
-			chats = append(chats, r.chatToTL(c, 1))
+			parts, _ := r.store.GetChatParticipants(ctx, pid)
+			chats = append(chats, r.chatToTL(c, int32(len(parts)), uid))
 		}
 	case store.PeerTypeChannel:
 		if ch, err := r.store.GetChannel(ctx, pid); err == nil && ch != nil {
-			chats = append(chats, r.channelToTL(ch, 1, false))
+			cnt, _ := r.store.CountChannelParticipants(ctx, pid)
+			chats = append(chats, r.channelToTL(ch, cnt, ch.CreatorID == uid))
 		}
 	}
 	return &tl.MessagesPeerSettings{
@@ -464,6 +481,7 @@ func (r *Router) deliverMessage(
 	text string,
 	mediaType string,
 	mediaJSON []byte,
+	entitiesJSON []byte,
 	replyToMsgID int32,
 ) (tl.Object, error) {
 	buildUpd := func(ownerID int64, msg store.MessageRow, pts int32) ([]byte, error) {
@@ -474,6 +492,10 @@ func (r *Router) deliverMessage(
 		})
 	}
 	now := int32(time.Now().Unix())
+	var exclSelf int64
+	if sc != nil {
+		exclSelf = sc.AuthKeyID
+	}
 
 	if pt == store.PeerTypeUser {
 		if err := r.checkUserBlocked(ctx, uid, pid); err != nil {
@@ -483,7 +505,7 @@ func (r *Router) deliverMessage(
 		if err != nil || targetUser == nil {
 			return nil, &session.RPCError{Code: 400, Message: "PEER_ID_INVALID"}
 		}
-		senderRes, recRes, err := r.store.SendDirectMessage(ctx, uid, pid, randomID, text, mediaType, mediaJSON, nil, replyToMsgID, buildUpd)
+		senderRes, recRes, err := r.store.SendDirectMessage(ctx, uid, pid, randomID, text, mediaType, mediaJSON, entitiesJSON, replyToMsgID, buildUpd)
 		if err != nil {
 			return nil, &session.RPCError{Code: 500, Message: "SEND_MESSAGE_FAILED"}
 		}
@@ -492,7 +514,7 @@ func (r *Router) deliverMessage(
 
 		// Push to sender's other logged-in devices
 		if r.bus != nil {
-			r.bus.PublishToUser(uid, sc.AuthKeyID, &tl.Updates{
+			r.bus.PublishToUser(uid, exclSelf, &tl.Updates{
 				Updates: []tl.UpdateClass{&tl.UpdateNewMessage{Message: senderTLMsg, Pts: senderRes.PTS, PtsCount: 1}},
 				Users:   []tl.UserClass{r.userToTL(ctx, senderRow, uid), r.userToTL(ctx, targetUser, uid)},
 				Date:    now,
@@ -526,12 +548,12 @@ func (r *Router) deliverMessage(
 		if err != nil || chat == nil {
 			return nil, &session.RPCError{Code: 400, Message: "CHAT_ID_INVALID"}
 		}
-		results, err := r.store.SendChatMessage(ctx, pid, uid, randomID, text, mediaType, mediaJSON, nil, replyToMsgID, buildUpd)
+		results, err := r.store.SendChatMessage(ctx, pid, uid, randomID, text, mediaType, mediaJSON, entitiesJSON, replyToMsgID, buildUpd)
 		if err != nil {
 			return nil, &session.RPCError{Code: 500, Message: "SEND_CHAT_MESSAGE_FAILED"}
 		}
 		senderRow, _ := r.store.GetUserByID(ctx, uid)
-		chatTL := r.chatToTL(chat, int32(len(results)))
+		senderChatTL := r.chatToTL(chat, int32(len(results)), uid)
 
 		var senderRes *store.DeliveryResult
 		for i := range results {
@@ -539,10 +561,10 @@ func (r *Router) deliverMessage(
 			if res.OwnerID == uid {
 				senderRes = &res
 				if r.bus != nil {
-					r.bus.PublishToUser(uid, sc.AuthKeyID, &tl.Updates{
+					r.bus.PublishToUser(uid, exclSelf, &tl.Updates{
 						Updates: []tl.UpdateClass{&tl.UpdateNewMessage{Message: r.messageRowToTL(res.Msg), Pts: res.PTS, PtsCount: 1}},
 						Users:   []tl.UserClass{r.userToTL(ctx, senderRow, uid)},
-						Chats:   []tl.ChatClass{chatTL},
+						Chats:   []tl.ChatClass{senderChatTL},
 						Date:    now,
 					})
 				}
@@ -550,7 +572,7 @@ func (r *Router) deliverMessage(
 				r.bus.PublishToUser(res.OwnerID, 0, &tl.Updates{
 					Updates: []tl.UpdateClass{&tl.UpdateNewMessage{Message: r.messageRowToTL(res.Msg), Pts: res.PTS, PtsCount: 1}},
 					Users:   []tl.UserClass{r.userToTL(ctx, senderRow, res.OwnerID)},
-					Chats:   []tl.ChatClass{chatTL},
+					Chats:   []tl.ChatClass{r.chatToTL(chat, int32(len(results)), res.OwnerID)},
 					Date:    now,
 				})
 			}
@@ -564,7 +586,7 @@ func (r *Router) deliverMessage(
 				&tl.UpdateNewMessage{Message: r.messageRowToTL(senderRes.Msg), Pts: senderRes.PTS, PtsCount: 1},
 			},
 			Users: []tl.UserClass{r.userToTL(ctx, senderRow, uid)},
-			Chats: []tl.ChatClass{chatTL},
+			Chats: []tl.ChatClass{senderChatTL},
 			Date:  now,
 		}, nil
 	}
@@ -574,10 +596,10 @@ func (r *Router) deliverMessage(
 		if err != nil || ch == nil {
 			return nil, &session.RPCError{Code: 400, Message: "CHANNEL_INVALID"}
 		}
-		cm, pts, memberIDs, err := r.store.SendChannelMessage(ctx, pid, uid, text, mediaType, mediaJSON, nil, replyToMsgID, 0,
+		cm, pts, memberIDs, err := r.store.SendChannelMessage(ctx, pid, uid, text, mediaType, mediaJSON, entitiesJSON, replyToMsgID, 0,
 			func(msg store.ChannelMessageRow, p int32) ([]byte, error) {
 				return tl.Marshal(&tl.UpdateNewChannelMessage{
-					Message:  r.channelMessageToTL(msg, ch),
+					Message:  r.channelMessageToTL(msg, ch, 0),
 					Pts:      p,
 					PtsCount: 1,
 				})
@@ -587,16 +609,14 @@ func (r *Router) deliverMessage(
 		}
 		senderRow, _ := r.store.GetUserByID(ctx, uid)
 		cnt, _ := r.store.CountChannelParticipants(ctx, pid)
-		tlMsg := r.channelMessageToTL(cm, ch)
-		updNew := &tl.UpdateNewChannelMessage{Message: tlMsg, Pts: pts, PtsCount: 1}
 		if r.bus != nil {
 			for _, memberID := range memberIDs {
 				excl := int64(0)
 				if memberID == uid {
-					excl = sc.AuthKeyID
+					excl = exclSelf
 				}
 				r.bus.PublishToUser(memberID, excl, &tl.Updates{
-					Updates: []tl.UpdateClass{updNew},
+					Updates: []tl.UpdateClass{&tl.UpdateNewChannelMessage{Message: r.channelMessageToTL(cm, ch, memberID), Pts: pts, PtsCount: 1}},
 					Chats:   []tl.ChatClass{r.channelToTL(ch, cnt, ch.CreatorID == memberID)},
 					Users:   []tl.UserClass{r.userToTL(ctx, senderRow, memberID)},
 					Date:    now,
@@ -606,7 +626,7 @@ func (r *Router) deliverMessage(
 		return &tl.Updates{
 			Updates: []tl.UpdateClass{
 				&tl.UpdateMessageID{Id: cm.MsgID, RandomId: randomID},
-				updNew,
+				&tl.UpdateNewChannelMessage{Message: r.channelMessageToTL(cm, ch, uid), Pts: pts, PtsCount: 1},
 			},
 			Chats: []tl.ChatClass{r.channelToTL(ch, cnt, ch.CreatorID == uid)},
 			Users: []tl.UserClass{r.userToTL(ctx, senderRow, uid)},
@@ -627,6 +647,12 @@ func (r *Router) messagesSendMessage(ctx context.Context, sc *session.SessionCon
 	if err != nil {
 		return nil, err
 	}
+	if pt == store.PeerTypeUser {
+		if err := r.checkUserBlocked(ctx, uid, pid); err != nil {
+			return nil, err
+		}
+	}
+	entJSON := encodeEntities(in.Entities)
 	if in.ScheduleDate != nil && *in.ScheduleDate > int32(time.Now().Unix()) {
 		schedMsgID, serr := r.store.SaveScheduledMessage(ctx, uid, pt, pid, in.Message, time.Unix(int64(*in.ScheduleDate), 0))
 		if serr != nil {
@@ -636,45 +662,74 @@ func (r *Router) messagesSendMessage(ctx context.Context, sc *session.SessionCon
 			Updates: []tl.UpdateClass{
 				&tl.UpdateNewScheduledMessage{
 					Message: &tl.Message{
-						Out:     true,
-						Id:      schedMsgID,
-						FromId:  &tl.PeerUser{UserId: uid},
-						PeerId:  peerToTL(pt, pid),
-						Date:    *in.ScheduleDate,
-						Message: in.Message,
+						Out:      true,
+						Id:       schedMsgID,
+						FromId:   &tl.PeerUser{UserId: uid},
+						PeerId:   peerToTL(pt, pid),
+						Date:     *in.ScheduleDate,
+						Message:  in.Message,
+						Entities: in.Entities,
 					},
 				},
 			},
 			Date: int32(time.Now().Unix()),
 		}, nil
 	}
-	return r.deliverMessage(ctx, sc, uid, pt, pid, in.RandomId, in.Message, "", nil, extractReplyToMsgID(in.ReplyTo))
+	return r.deliverMessage(ctx, sc, uid, pt, pid, in.RandomId, in.Message, "", nil, entJSON, extractReplyToMsgID(in.ReplyTo))
 }
 
-func (r *Router) messagesSendMedia(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
-	uid, err := requireAuth(sc)
-	if err != nil {
-		return nil, err
+func rollDiceValue(emoticon string) int32 {
+	sides := 6
+	switch emoticon {
+	case "🎰":
+		sides = 64
+	case "🎯", "🎳":
+		sides = 6
+	case "🏀", "⚽":
+		sides = 5
 	}
-	in := req.(*tl.MessagesSendMediaRequest)
-	pt, pid, err := resolveInputPeer(sc, in.Peer)
-	if err != nil {
-		return nil, err
-	}
-	if pt == store.PeerTypeUser {
-		if err := r.checkUserBlocked(ctx, uid, pid); err != nil {
-			return nil, err
-		}
-	}
+	var b [1]byte
+	_, _ = cryptorand.Read(b[:])
+	return int32(int(b[0])%sides) + 1
+}
 
+func (r *Router) resolveInputMedia(ctx context.Context, authKeyID, uid int64, pt int16, pid int64, rawMedia tl.InputMediaClass) (string, storedMediaMeta, error) {
 	var mediaType string
 	var meta storedMediaMeta
 
-	switch m := in.Media.(type) {
+	encodeAttrList := func(attrs []tl.DocumentAttributeClass) {
+		for _, attr := range attrs {
+			if raw, err := tl.Marshal(attr); err == nil && len(raw) > 0 {
+				meta.AttributesTL = append(meta.AttributesTL, base64.StdEncoding.EncodeToString(raw))
+			}
+			switch a := attr.(type) {
+			case *tl.DocumentAttributeFilename:
+				if a.FileName != "" {
+					meta.FileName = a.FileName
+				}
+			case *tl.DocumentAttributeImageSize:
+				if a.W > 0 {
+					meta.Width = a.W
+				}
+				if a.H > 0 {
+					meta.Height = a.H
+				}
+			case *tl.DocumentAttributeVideo:
+				if a.W > 0 {
+					meta.Width = a.W
+				}
+				if a.H > 0 {
+					meta.Height = a.H
+				}
+			}
+		}
+	}
+
+	switch m := rawMedia.(type) {
 	case *tl.InputMediaUploadedPhoto:
-		fRow, err := r.assembleInputFile(ctx, sc.AuthKeyID, uid, m.File, "photo", "image/jpeg")
+		fRow, err := r.assembleInputFile(ctx, authKeyID, uid, m.File, "photo", "image/jpeg")
 		if err != nil {
-			return nil, err
+			return "", meta, err
 		}
 		mediaType = "photo"
 		meta = storedMediaMeta{
@@ -683,24 +738,19 @@ func (r *Router) messagesSendMedia(ctx context.Context, sc *session.SessionConte
 			Width: 800, Height: 600, DCID: fRow.DCID, Date: int32(fRow.CreatedAt.Unix()),
 		}
 	case *tl.InputMediaUploadedDocument:
-		fRow, err := r.assembleInputFile(ctx, sc.AuthKeyID, uid, m.File, "document", m.MimeType)
+		fRow, err := r.assembleInputFile(ctx, authKeyID, uid, m.File, "document", m.MimeType)
 		if err != nil {
-			return nil, err
-		}
-		fileName := fRow.FileName
-		for _, attr := range m.Attributes {
-			if fn, ok := attr.(*tl.DocumentAttributeFilename); ok && fn.FileName != "" {
-				fileName = fn.FileName
-			}
-		}
-		if fileName == "" {
-			fileName = "file" + filepath.Ext(fRow.FileName)
+			return "", meta, err
 		}
 		mediaType = "document"
 		meta = storedMediaMeta{
 			FileID: fRow.ID, AccessHash: fRow.AccessHash, FileRef: fRow.FileReference,
-			MimeType: fRow.MimeType, FileName: fileName, Size: fRow.Size,
+			MimeType: fRow.MimeType, FileName: fRow.FileName, Size: fRow.Size,
 			DCID: fRow.DCID, Date: int32(fRow.CreatedAt.Unix()),
+		}
+		encodeAttrList(m.Attributes)
+		if meta.FileName == "" {
+			meta.FileName = "file" + filepath.Ext(fRow.FileName)
 		}
 	case *tl.InputMediaPhoto:
 		if ip, ok := m.Id.(*tl.InputPhoto); ok {
@@ -715,13 +765,15 @@ func (r *Router) messagesSendMedia(ctx context.Context, sc *session.SessionConte
 		}
 	case *tl.InputMediaDocument:
 		if id, ok := m.Id.(*tl.InputDocument); ok {
-			if fRow, err := r.store.GetFileByID(ctx, id.Id); err == nil && fRow != nil {
+			if docTL := r.resolveInputDocumentTL(ctx, id.Id); docTL != nil {
 				mediaType = "document"
 				meta = storedMediaMeta{
-					FileID: fRow.ID, AccessHash: fRow.AccessHash, FileRef: fRow.FileReference,
-					MimeType: fRow.MimeType, FileName: fRow.FileName, Size: fRow.Size,
-					DCID: fRow.DCID, Date: int32(fRow.CreatedAt.Unix()),
+					FileID: docTL.Id, AccessHash: docTL.AccessHash, FileRef: docTL.FileReference,
+					MimeType: docTL.MimeType, Size: docTL.Size,
+					DCID: docTL.DcId, Date: docTL.Date,
+					HasThumb: docTL.Thumbs != nil && len(*docTL.Thumbs) > 0,
 				}
+				encodeAttrList(docTL.Attributes)
 			}
 		}
 	case *tl.InputMediaPoll:
@@ -759,7 +811,77 @@ func (r *Router) messagesSendMedia(ctx context.Context, sc *session.SessionConte
 				PollQuiz:     pl.Quiz,
 			}
 		}
+	case *tl.InputMediaDice:
+		mediaType = "dice"
+		meta = storedMediaMeta{
+			DiceEmoticon: m.Emoticon,
+			DiceValue:    rollDiceValue(m.Emoticon),
+		}
+	case *tl.InputMediaGeoPoint:
+		if gp, ok := m.GeoPoint.(*tl.InputGeoPoint); ok {
+			mediaType = "geo"
+			meta = storedMediaMeta{GeoLat: gp.Lat, GeoLong: gp.Long}
+		}
+	case *tl.InputMediaVenue:
+		if gp, ok := m.GeoPoint.(*tl.InputGeoPoint); ok {
+			mediaType = "venue"
+			meta = storedMediaMeta{
+				GeoLat: gp.Lat, GeoLong: gp.Long,
+				VenueTitle: m.Title, VenueAddr: m.Address,
+				VenueProv: m.Provider, VenueID: m.VenueId, VenueType: m.VenueType,
+			}
+		}
+	case *tl.InputMediaContact:
+		mediaType = "contact"
+		var contactUID int64
+		if u, err := r.store.GetUserByPhone(ctx, m.PhoneNumber); err == nil && u != nil {
+			contactUID = u.ID
+		}
+		meta = storedMediaMeta{
+			ContactPhone: m.PhoneNumber, ContactFirst: m.FirstName,
+			ContactLast: m.LastName, ContactVcard: m.Vcard, ContactUID: contactUID,
+		}
 	}
+	return mediaType, meta, nil
+}
+
+func (r *Router) resolveInputDocumentTL(ctx context.Context, docID int64) *tl.Document {
+	if docID == 0 {
+		return nil
+	}
+	if fRow, err := r.store.GetFileByID(ctx, docID); err == nil && fRow != nil {
+		return fileRowToDocument(fRow)
+	}
+	if rsf, err := r.store.GetRemoteStickerFile(ctx, docID); err == nil && rsf != nil {
+		return r.stickerItemDocTLWithMeta(ctx, docID, rsf.Emoticon, rsf.SetID, 0, rsf.IsEmoji, rsf)
+	}
+	if raw := starGiftStickerBytes(docID); len(raw) > 0 {
+		return r.stickerItemDocTL(ctx, docID, "🎁", store.Default3DStickerSetID, store.Default3DStickerSetID^0x51a7c3)
+	}
+	return nil
+}
+
+func (r *Router) messagesSendMedia(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.MessagesSendMediaRequest)
+	pt, pid, err := resolveInputPeer(sc, in.Peer)
+	if err != nil {
+		return nil, err
+	}
+	if pt == store.PeerTypeUser {
+		if err := r.checkUserBlocked(ctx, uid, pid); err != nil {
+			return nil, err
+		}
+	}
+
+	mediaType, meta, err := r.resolveInputMedia(ctx, sc.AuthKeyID, uid, pt, pid, in.Media)
+	if err != nil {
+		return nil, err
+	}
+	entJSON := encodeEntities(in.Entities)
 
 	if in.ScheduleDate != nil && *in.ScheduleDate > int32(time.Now().Unix()) {
 		schedMsgID, serr := r.store.SaveScheduledMessage(ctx, uid, pt, pid, in.Message, time.Unix(int64(*in.ScheduleDate), 0))
@@ -768,12 +890,13 @@ func (r *Router) messagesSendMedia(ctx context.Context, sc *session.SessionConte
 				Updates: []tl.UpdateClass{
 					&tl.UpdateNewScheduledMessage{
 						Message: &tl.Message{
-							Out:     true,
-							Id:      schedMsgID,
-							FromId:  &tl.PeerUser{UserId: uid},
-							PeerId:  peerToTL(pt, pid),
-							Date:    *in.ScheduleDate,
-							Message: in.Message,
+							Out:      true,
+							Id:       schedMsgID,
+							FromId:   &tl.PeerUser{UserId: uid},
+							PeerId:   peerToTL(pt, pid),
+							Date:     *in.ScheduleDate,
+							Message:  in.Message,
+							Entities: in.Entities,
 						},
 					},
 				},
@@ -783,7 +906,7 @@ func (r *Router) messagesSendMedia(ctx context.Context, sc *session.SessionConte
 	}
 
 	mediaJSON, _ := json.Marshal(meta)
-	resp, err := r.deliverMessage(ctx, sc, uid, pt, pid, in.RandomId, in.Message, mediaType, mediaJSON, extractReplyToMsgID(in.ReplyTo))
+	resp, err := r.deliverMessage(ctx, sc, uid, pt, pid, in.RandomId, in.Message, mediaType, mediaJSON, entJSON, extractReplyToMsgID(in.ReplyTo))
 	if err == nil && mediaType == "poll" && meta.PollID != 0 {
 		if upd, ok := resp.(*tl.Updates); ok {
 			for _, u := range upd.Updates {
@@ -807,14 +930,73 @@ func (r *Router) messagesEditMessage(ctx context.Context, sc *session.SessionCon
 	if in.Message != nil {
 		newText = *in.Message
 	}
-	m, pts, err := r.store.EditMessage(ctx, uid, in.Id, newText)
+	entJSON := encodeEntities(in.Entities)
+	now := int32(time.Now().Unix())
+	var exclSelf int64
+	if sc != nil {
+		exclSelf = sc.AuthKeyID
+	}
+
+	if in.Peer != nil {
+		if pt, pid, perr := resolveInputPeer(sc, in.Peer); perr == nil && pt == store.PeerTypeChannel {
+			ch, _ := r.store.GetChannel(ctx, pid)
+			cm, pts, memberIDs, cerr := r.store.EditChannelMessage(ctx, pid, in.Id, newText, entJSON,
+				func(msg store.ChannelMessageRow, p int32) ([]byte, error) {
+					return tl.Marshal(&tl.UpdateEditChannelMessage{
+						Message:  r.channelMessageToTL(msg, ch, 0),
+						Pts:      p,
+						PtsCount: 1,
+					})
+				})
+			if cerr != nil {
+				return nil, &session.RPCError{Code: 400, Message: "MESSAGE_NOT_MODIFIED"}
+			}
+			if r.bus != nil {
+				for _, mid := range memberIDs {
+					excl := int64(0)
+					if mid == uid {
+						excl = exclSelf
+					}
+					r.bus.PublishToUser(mid, excl, &tl.Updates{
+						Updates: []tl.UpdateClass{&tl.UpdateEditChannelMessage{Message: r.channelMessageToTL(cm, ch, mid), Pts: pts, PtsCount: 1}},
+						Date:    now,
+					})
+				}
+			}
+			return &tl.Updates{
+				Updates: []tl.UpdateClass{&tl.UpdateEditChannelMessage{Message: r.channelMessageToTL(cm, ch, uid), Pts: pts, PtsCount: 1}},
+				Date:    now,
+			}, nil
+		}
+	}
+
+	m, pts, peerEdits, err := r.store.EditMessageWithPeers(ctx, uid, in.Id, newText, entJSON,
+		func(_ int64, msg store.MessageRow, p int32) ([]byte, error) {
+			return tl.Marshal(&tl.UpdateEditMessage{
+				Message:  r.messageRowToTL(msg),
+				Pts:      p,
+				PtsCount: 1,
+			})
+		})
 	if err != nil {
 		return nil, &session.RPCError{Code: 400, Message: "MESSAGE_NOT_MODIFIED"}
 	}
 	tlMsg := r.messageRowToTL(m)
+	if r.bus != nil {
+		r.bus.PublishToUser(uid, exclSelf, &tl.Updates{
+			Updates: []tl.UpdateClass{&tl.UpdateEditMessage{Message: tlMsg, Pts: pts, PtsCount: 1}},
+			Date:    now,
+		})
+		for _, pe := range peerEdits {
+			r.bus.PublishToUser(pe.OwnerID, 0, &tl.Updates{
+				Updates: []tl.UpdateClass{&tl.UpdateEditMessage{Message: r.messageRowToTL(pe.Msg), Pts: pe.PTS, PtsCount: 1}},
+				Date:    now,
+			})
+		}
+	}
 	return &tl.Updates{
 		Updates: []tl.UpdateClass{&tl.UpdateEditMessage{Message: tlMsg, Pts: pts, PtsCount: 1}},
-		Date:    int32(time.Now().Unix()),
+		Date:    now,
 	}, nil
 }
 
@@ -824,9 +1006,22 @@ func (r *Router) messagesDeleteMessages(ctx context.Context, sc *session.Session
 		return nil, err
 	}
 	in := req.(*tl.MessagesDeleteMessagesRequest)
-	pts, err := r.store.DeleteMessages(ctx, uid, in.Id)
+	pts, peerBatches, err := r.store.DeleteMessagesWithRevoke(ctx, uid, in.Id, in.Revoke)
 	if err != nil {
 		return nil, &session.RPCError{Code: 500, Message: "INTERNAL_ERROR"}
+	}
+	if r.bus != nil {
+		now := int32(time.Now().Unix())
+		r.bus.PublishToUser(uid, sc.AuthKeyID, &tl.Updates{
+			Updates: []tl.UpdateClass{&tl.UpdateDeleteMessages{Messages: in.Id, Pts: pts, PtsCount: 1}},
+			Date:    now,
+		})
+		for _, b := range peerBatches {
+			r.bus.PublishToUser(b.OwnerID, 0, &tl.Updates{
+				Updates: []tl.UpdateClass{&tl.UpdateDeleteMessages{Messages: b.MsgIDs, Pts: b.PTS, PtsCount: 1}},
+				Date:    now,
+			})
+		}
 	}
 	return &tl.MessagesAffectedMessages{Pts: pts, PtsCount: 1}, nil
 }
@@ -841,9 +1036,24 @@ func (r *Router) messagesDeleteHistory(ctx context.Context, sc *session.SessionC
 	if err != nil {
 		return nil, err
 	}
-	pts, err := r.store.DeleteHistory(ctx, uid, pt, pid, in.MaxId)
+	pts, deletedIDs, peerBatch, err := r.store.DeleteHistoryWithRevoke(ctx, uid, pt, pid, in.MaxId, in.Revoke, in.JustClear)
 	if err != nil {
 		return nil, &session.RPCError{Code: 500, Message: "INTERNAL_ERROR"}
+	}
+	if r.bus != nil {
+		now := int32(time.Now().Unix())
+		if len(deletedIDs) > 0 {
+			r.bus.PublishToUser(uid, sc.AuthKeyID, &tl.Updates{
+				Updates: []tl.UpdateClass{&tl.UpdateDeleteMessages{Messages: deletedIDs, Pts: pts, PtsCount: 1}},
+				Date:    now,
+			})
+		}
+		if peerBatch != nil && len(peerBatch.MsgIDs) > 0 {
+			r.bus.PublishToUser(peerBatch.OwnerID, 0, &tl.Updates{
+				Updates: []tl.UpdateClass{&tl.UpdateDeleteMessages{Messages: peerBatch.MsgIDs, Pts: peerBatch.PTS, PtsCount: 1}},
+				Date:    now,
+			})
+		}
 	}
 	return &tl.MessagesAffectedHistory{Pts: pts, PtsCount: 1, Offset: 0}, nil
 }
@@ -919,7 +1129,7 @@ func (r *Router) messagesForwardMessages(ctx context.Context, sc *session.Sessio
 		if i < len(in.RandomId) {
 			rid = in.RandomId[i]
 		}
-		res, err := r.deliverMessage(ctx, sc, uid, pt, pid, rid, orig.Message, orig.MediaType, orig.MediaJSON, 0)
+		res, err := r.deliverMessage(ctx, sc, uid, pt, pid, rid, orig.Message, orig.MediaType, orig.MediaJSON, orig.EntitiesJSON, 0)
 		if err == nil {
 			if u, ok := res.(*tl.Updates); ok {
 				allUpdates = append(allUpdates, u.Updates...)
@@ -929,12 +1139,125 @@ func (r *Router) messagesForwardMessages(ctx context.Context, sc *session.Sessio
 	return &tl.Updates{Updates: allUpdates, Date: int32(time.Now().Unix())}, nil
 }
 
+func buildChatParticipantsTL(chat *store.ChatRow, parts []store.ChatParticipantRow) *tl.ChatParticipants {
+	tlParts := make([]tl.ChatParticipantClass, 0, len(parts))
+	for _, p := range parts {
+		switch p.Role {
+		case "creator":
+			tlParts = append(tlParts, &tl.ChatParticipantCreator{UserId: p.UserID})
+		case "admin":
+			tlParts = append(tlParts, &tl.ChatParticipantAdmin{UserId: p.UserID, InviterId: p.InviterID, Date: int32(p.Date.Unix())})
+		default:
+			tlParts = append(tlParts, &tl.ChatParticipant{UserId: p.UserID, InviterId: p.InviterID, Date: int32(p.Date.Unix())})
+		}
+	}
+	return &tl.ChatParticipants{
+		ChatId:       chat.ID,
+		Participants: tlParts,
+		Version:      chat.Version,
+	}
+}
+
+func (r *Router) marshalServiceMediaJSON(act tl.MessageActionClass) []byte {
+	raw, err := tl.Marshal(act)
+	if err != nil {
+		return nil
+	}
+	b, _ := json.Marshal(map[string]string{"action_tl": base64.StdEncoding.EncodeToString(raw)})
+	return b
+}
+
+func (r *Router) emitAndBroadcastChatAction(
+	ctx context.Context,
+	sc *session.SessionContext,
+	chat *store.ChatRow,
+	parts []store.ChatParticipantRow,
+	actorUID int64,
+	act tl.MessageActionClass,
+	extraNotifyUIDs ...int64,
+) ([]tl.UpdateClass, []tl.UserClass, tl.ChatClass) {
+	now := int32(time.Now().Unix())
+	var exclSelf int64
+	if sc != nil {
+		exclSelf = sc.AuthKeyID
+	}
+	buildUpd := func(_ int64, msg store.MessageRow, pts int32) ([]byte, error) {
+		return tl.Marshal(&tl.UpdateNewMessage{Message: r.messageRowToTL(msg), Pts: pts, PtsCount: 1})
+	}
+	var results []store.DeliveryResult
+	if act != nil {
+		if mjson := r.marshalServiceMediaJSON(act); len(mjson) > 0 {
+			results, _ = r.store.SendChatMessage(ctx, chat.ID, actorUID, mediaRandomSeq.Add(1), "", "service", mjson, nil, 0, buildUpd)
+		}
+	}
+	msgByOwner := make(map[int64]store.DeliveryResult, len(results))
+	for _, res := range results {
+		msgByOwner[res.OwnerID] = res
+	}
+	uSet := map[int64]bool{actorUID: true}
+	var allIDs []int64
+	for _, p := range parts {
+		if p.UserID != 0 && !uSet[p.UserID] {
+			uSet[p.UserID] = true
+		}
+	}
+	for _, eid := range extraNotifyUIDs {
+		if eid != 0 && !uSet[eid] {
+			uSet[eid] = true
+		}
+	}
+	for id := range uSet {
+		allIDs = append(allIDs, id)
+	}
+	uRows, _ := r.store.GetUsersByIDs(ctx, allIDs)
+	buildUsersFor := func(viewer int64) []tl.UserClass {
+		out := make([]tl.UserClass, 0, len(uRows))
+		for _, u := range uRows {
+			out = append(out, r.userToTL(ctx, u, viewer))
+		}
+		return out
+	}
+
+	tlParts := buildChatParticipantsTL(chat, parts)
+	updParts := &tl.UpdateChatParticipants{Participants: tlParts}
+	updChat := &tl.UpdateChat{ChatId: chat.ID}
+	count := int32(len(parts))
+
+	if r.bus != nil {
+		for targetUID := range uSet {
+			upds := []tl.UpdateClass{updParts, updChat}
+			if res, ok := msgByOwner[targetUID]; ok {
+				upds = append([]tl.UpdateClass{&tl.UpdateNewMessage{Message: r.messageRowToTL(res.Msg), Pts: res.PTS, PtsCount: 1}}, upds...)
+			}
+			excl := int64(0)
+			if targetUID == actorUID {
+				excl = exclSelf
+			}
+			r.bus.PublishToUser(targetUID, excl, &tl.Updates{
+				Updates: upds,
+				Chats:   []tl.ChatClass{r.chatToTL(chat, count, targetUID)},
+				Users:   buildUsersFor(targetUID),
+				Date:    now,
+			})
+		}
+	}
+
+	actorUpds := []tl.UpdateClass{updParts}
+	if res, ok := msgByOwner[actorUID]; ok {
+		actorUpds = append([]tl.UpdateClass{&tl.UpdateNewMessage{Message: r.messageRowToTL(res.Msg), Pts: res.PTS, PtsCount: 1}}, actorUpds...)
+	}
+	return actorUpds, buildUsersFor(actorUID), r.chatToTL(chat, count, actorUID)
+}
+
 func (r *Router) messagesCreateChat(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
 	uid, err := requireAuth(sc)
 	if err != nil {
 		return nil, err
 	}
 	in := req.(*tl.MessagesCreateChatRequest)
+	if strings.TrimSpace(in.Title) == "" {
+		return nil, &session.RPCError{Code: 400, Message: "NO_CHAT_TITLE"}
+	}
 	var memberIDs []int64
 	for _, iu := range in.Users {
 		if id, err := resolveInputUserID(sc, iu); err == nil && id != 0 {
@@ -949,22 +1272,23 @@ func (r *Router) messagesCreateChat(ctx context.Context, sc *session.SessionCont
 	for _, p := range parts {
 		allIDs = append(allIDs, p.UserID)
 	}
-	uRows, _ := r.store.GetUsersByIDs(ctx, allIDs)
-	users := make([]tl.UserClass, 0, len(uRows))
-	for _, u := range uRows {
-		users = append(users, r.userToTL(ctx, u, uid))
-	}
-	chatTL := r.chatToTL(chat, int32(len(parts)))
-	upd := &tl.Updates{
-		Chats: []tl.ChatClass{chatTL},
-		Users: users,
-		Date:  int32(time.Now().Unix()),
-	}
-	return &tl.MessagesInvitedUsers{Updates: upd}, nil
+	upds, users, chatTL := r.emitAndBroadcastChatAction(
+		ctx, sc, chat, parts, uid,
+		&tl.MessageActionChatCreate{Title: chat.Title, Users: allIDs},
+	)
+	return &tl.MessagesInvitedUsers{
+		Updates: &tl.Updates{
+			Updates: upds,
+			Chats:   []tl.ChatClass{chatTL},
+			Users:   users,
+			Date:    int32(time.Now().Unix()),
+		},
+	}, nil
 }
 
 func (r *Router) messagesGetChats(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
 	in := req.(*tl.MessagesGetChatsRequest)
@@ -972,7 +1296,7 @@ func (r *Router) messagesGetChats(ctx context.Context, sc *session.SessionContex
 	chats := make([]tl.ChatClass, 0, len(rows))
 	for _, c := range rows {
 		parts, _ := r.store.GetChatParticipants(ctx, c.ID)
-		chats = append(chats, r.chatToTL(c, int32(len(parts))))
+		chats = append(chats, r.chatToTL(c, int32(len(parts)), uid))
 	}
 	return &tl.MessagesChats{Chats: chats}, nil
 }
@@ -988,18 +1312,9 @@ func (r *Router) messagesGetFullChat(ctx context.Context, sc *session.SessionCon
 		return nil, &session.RPCError{Code: 400, Message: "CHAT_ID_INVALID"}
 	}
 	parts, _ := r.store.GetChatParticipants(ctx, c.ID)
-	tlParts := make([]tl.ChatParticipantClass, 0, len(parts))
 	uIDs := make([]int64, 0, len(parts))
 	for _, p := range parts {
 		uIDs = append(uIDs, p.UserID)
-		switch p.Role {
-		case "creator":
-			tlParts = append(tlParts, &tl.ChatParticipantCreator{UserId: p.UserID})
-		case "admin":
-			tlParts = append(tlParts, &tl.ChatParticipantAdmin{UserId: p.UserID, InviterId: p.InviterID, Date: int32(p.Date.Unix())})
-		default:
-			tlParts = append(tlParts, &tl.ChatParticipant{UserId: p.UserID, InviterId: p.InviterID, Date: int32(p.Date.Unix())})
-		}
 	}
 	uRows, _ := r.store.GetUsersByIDs(ctx, uIDs)
 	users := make([]tl.UserClass, 0, len(uRows))
@@ -1008,13 +1323,14 @@ func (r *Router) messagesGetFullChat(ctx context.Context, sc *session.SessionCon
 	}
 	return &tl.MessagesChatFull{
 		FullChat: &tl.ChatFull{
+			CanSetUsername: true,
 			Id:             c.ID,
 			About:          c.About,
-			Participants:   &tl.ChatParticipants{ChatId: c.ID, Participants: tlParts, Version: c.Version},
+			Participants:   buildChatParticipantsTL(c, parts),
 			ChatPhoto:      &tl.PhotoEmpty{},
 			NotifySettings: defaultNotifySettings(),
 		},
-		Chats: []tl.ChatClass{r.chatToTL(c, int32(len(parts)))},
+		Chats: []tl.ChatClass{r.chatToTL(c, int32(len(parts)), uid)},
 		Users: users,
 	}, nil
 }
@@ -1034,16 +1350,26 @@ func (r *Router) messagesAddChatUser(ctx context.Context, sc *session.SessionCon
 	}
 	c, _ := r.store.GetChat(ctx, in.ChatId)
 	parts, _ := r.store.GetChatParticipants(ctx, in.ChatId)
+	if c == nil {
+		return nil, &session.RPCError{Code: 400, Message: "CHAT_ID_INVALID"}
+	}
+	upds, users, chatTL := r.emitAndBroadcastChatAction(
+		ctx, sc, c, parts, uid,
+		&tl.MessageActionChatAddUser{Users: []int64{targetID}},
+	)
 	return &tl.MessagesInvitedUsers{
 		Updates: &tl.Updates{
-			Chats: []tl.ChatClass{r.chatToTL(c, int32(len(parts)))},
-			Date:  int32(time.Now().Unix()),
+			Updates: upds,
+			Chats:   []tl.ChatClass{chatTL},
+			Users:   users,
+			Date:    int32(time.Now().Unix()),
 		},
 	}, nil
 }
 
 func (r *Router) messagesDeleteChatUser(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
 	in := req.(*tl.MessagesDeleteChatUserRequest)
@@ -1051,17 +1377,45 @@ func (r *Router) messagesDeleteChatUser(ctx context.Context, sc *session.Session
 	if err != nil {
 		return nil, err
 	}
-	_ = r.store.DeleteChatUser(ctx, in.ChatId, targetID)
 	c, _ := r.store.GetChat(ctx, in.ChatId)
+	if c == nil {
+		return nil, &session.RPCError{Code: 400, Message: "CHAT_ID_INVALID"}
+	}
+	// Send service message while targetID is still in participants so both sides record it, then remove targetID.
+	buildUpd := func(_ int64, msg store.MessageRow, pts int32) ([]byte, error) {
+		return tl.Marshal(&tl.UpdateNewMessage{Message: r.messageRowToTL(msg), Pts: pts, PtsCount: 1})
+	}
+	if mjson := r.marshalServiceMediaJSON(&tl.MessageActionChatDeleteUser{UserId: targetID}); len(mjson) > 0 {
+		results, _ := r.store.SendChatMessage(ctx, in.ChatId, uid, mediaRandomSeq.Add(1), "", "service", mjson, nil, 0, buildUpd)
+		if r.bus != nil {
+			now := int32(time.Now().Unix())
+			for _, res := range results {
+				excl := int64(0)
+				if res.OwnerID == uid {
+					excl = sc.AuthKeyID
+				}
+				r.bus.PublishToUser(res.OwnerID, excl, &tl.Updates{
+					Updates: []tl.UpdateClass{&tl.UpdateNewMessage{Message: r.messageRowToTL(res.Msg), Pts: res.PTS, PtsCount: 1}},
+					Date:    now,
+				})
+			}
+		}
+	}
+	_ = r.store.DeleteChatUser(ctx, in.ChatId, targetID)
+	c, _ = r.store.GetChat(ctx, in.ChatId)
 	parts, _ := r.store.GetChatParticipants(ctx, in.ChatId)
+	upds, users, chatTL := r.emitAndBroadcastChatAction(ctx, sc, c, parts, uid, nil, targetID)
 	return &tl.Updates{
-		Chats: []tl.ChatClass{r.chatToTL(c, int32(len(parts)))},
-		Date:  int32(time.Now().Unix()),
+		Updates: upds,
+		Chats:   []tl.ChatClass{chatTL},
+		Users:   users,
+		Date:    int32(time.Now().Unix()),
 	}, nil
 }
 
 func (r *Router) messagesEditChatTitle(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
 	in := req.(*tl.MessagesEditChatTitleRequest)
@@ -1070,9 +1424,18 @@ func (r *Router) messagesEditChatTitle(ctx context.Context, sc *session.SessionC
 	}
 	c, _ := r.store.GetChat(ctx, in.ChatId)
 	parts, _ := r.store.GetChatParticipants(ctx, in.ChatId)
+	if c == nil {
+		return nil, &session.RPCError{Code: 400, Message: "CHAT_ID_INVALID"}
+	}
+	upds, users, chatTL := r.emitAndBroadcastChatAction(
+		ctx, sc, c, parts, uid,
+		&tl.MessageActionChatEditTitle{Title: in.Title},
+	)
 	return &tl.Updates{
-		Chats: []tl.ChatClass{r.chatToTL(c, int32(len(parts)))},
-		Date:  int32(time.Now().Unix()),
+		Updates: append(upds, &tl.UpdateChat{ChatId: in.ChatId}),
+		Chats:   []tl.ChatClass{chatTL},
+		Users:   users,
+		Date:    int32(time.Now().Unix()),
 	}, nil
 }
 
@@ -1091,6 +1454,7 @@ func (r *Router) messagesSearch(ctx context.Context, sc *session.SessionContext,
 	for _, m := range rows {
 		tlMsgs = append(tlMsgs, r.messageRowToTL(m))
 	}
+	r.hydrateMessageReactions(ctx, uid, tlMsgs)
 	users, chats := r.collectPeersForMessages(ctx, uid, rows, nil, nil)
 	return &tl.MessagesMessagesSlice{
 		Count:    int32(len(tlMsgs)),
@@ -1114,6 +1478,7 @@ func (r *Router) messagesSearchGlobal(ctx context.Context, sc *session.SessionCo
 	for _, m := range rows {
 		tlMsgs = append(tlMsgs, r.messageRowToTL(m))
 	}
+	r.hydrateMessageReactions(ctx, uid, tlMsgs)
 	users, chats := r.collectPeersForMessages(ctx, uid, rows, nil, nil)
 	return &tl.MessagesMessagesSlice{
 		Count:    int32(len(tlMsgs)),
@@ -1191,6 +1556,6 @@ func (r *Router) ProcessDueScheduledMessages(ctx context.Context) {
 	}
 	for _, m := range rows {
 		sc := &session.SessionContext{UserID: m.OwnerID}
-		_, _ = r.deliverMessage(ctx, sc, m.OwnerID, m.PeerType, m.PeerID, time.Now().UnixNano(), m.Message, "", nil, 0)
+		_, _ = r.deliverMessage(ctx, sc, m.OwnerID, m.PeerType, m.PeerID, time.Now().UnixNano(), m.Message, "", nil, nil, 0)
 	}
 }

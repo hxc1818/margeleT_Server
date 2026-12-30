@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -665,13 +666,50 @@ func (s *Store) ListWalletTransactionsByMsgHash(ctx context.Context, hashes []st
 	if len(hashes) == 0 {
 		return nil, nil
 	}
+	seen := make(map[string]bool, len(hashes)*3)
+	var expanded []string
+	addVariant := func(v string) {
+		if v != "" && !seen[v] {
+			seen[v] = true
+			expanded = append(expanded, v)
+		}
+	}
+	for _, h := range hashes {
+		t := strings.TrimSpace(h)
+		if t == "" {
+			continue
+		}
+		addVariant(t)
+		if len(t) == 64 {
+			if raw, err := hex.DecodeString(t); err == nil {
+				addVariant(base64.StdEncoding.EncodeToString(raw))
+				addVariant(base64.RawURLEncoding.EncodeToString(raw))
+			}
+		} else {
+			for _, dec := range []func(string) ([]byte, error){
+				base64.StdEncoding.DecodeString,
+				base64.RawStdEncoding.DecodeString,
+				base64.URLEncoding.DecodeString,
+				base64.RawURLEncoding.DecodeString,
+			} {
+				if raw, err := dec(t); err == nil && len(raw) > 0 {
+					addVariant(hex.EncodeToString(raw))
+					addVariant(base64.StdEncoding.EncodeToString(raw))
+					break
+				}
+			}
+		}
+	}
+	if len(expanded) == 0 {
+		return nil, nil
+	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, user_id, from_address, to_address, from_user_id, to_user_id,
 		       amount_nano, fee_nano, incoming, comment, msg_hash, lt, date
 		FROM wallet_transactions
 		WHERE msg_hash = ANY($1)
 		ORDER BY date DESC, lt DESC
-	`, hashes)
+	`, expanded)
 	if err != nil {
 		return nil, err
 	}

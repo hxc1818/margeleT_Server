@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/hxc1818/margeleT_Server/internal/store"
@@ -76,8 +77,9 @@ func (r *Router) registerMessagesExt() {
 	r.register(&tl.MessagesAppendTodoListRequest{}, r.messagesAppendTodoList)
 	r.register(&tl.MessagesEditMessageWidgetDataRequest{}, r.messagesEditMessageWidgetData)
 
+	r.register(&tl.MessagesStartBotRequest{}, r.messagesStartBot)
+
 	for _, fn := range []tl.Function{
-		&tl.MessagesStartBotRequest{},
 		&tl.MessagesSendInlineBotResultRequest{},
 		&tl.MessagesSetGameScoreRequest{},
 		&tl.MessagesSendScreenshotNotificationRequest{},
@@ -115,7 +117,7 @@ func (r *Router) registerMessagesExt() {
 	r.register(&tl.MessagesReceivedMessagesRequest{}, r.messagesReceivedMessages)
 	r.register(&tl.MessagesReportRequest{}, r.messagesReport)
 	r.register(&tl.MessagesGetWebPagePreviewRequest{}, r.messagesGetWebPagePreview)
-	r.register(&tl.MessagesInstallStickerSetRequest{}, r.messagesInstallStickerSet)
+	r.register(&tl.MessagesInstallStickerSetRequest{}, r.messagesInstallStickerSetBridged)
 	r.register(&tl.MessagesGetMessagesViewsRequest{}, r.messagesGetMessagesViews)
 	r.register(&tl.MessagesGetDocumentByHashRequest{}, r.messagesGetDocumentByHash)
 	r.register(&tl.MessagesGetInlineBotResultsRequest{}, r.messagesGetInlineBotResults)
@@ -130,8 +132,8 @@ func (r *Router) registerMessagesExt() {
 	r.register(&tl.MessagesGetWebPageRequest{}, r.messagesGetWebPage)
 	r.register(&tl.MessagesUploadMediaRequest{}, r.messagesEmptyMedia)
 	r.register(&tl.MessagesUploadImportedMediaRequest{}, r.messagesEmptyMedia)
-	r.register(&tl.MessagesSearchStickerSetsRequest{}, r.messagesSearchStickerSets)
-	r.register(&tl.MessagesSearchEmojiStickerSetsRequest{}, r.messagesSearchStickerSets)
+	r.register(&tl.MessagesSearchStickerSetsRequest{}, r.messagesSearchStickerSetsBridged)
+	r.register(&tl.MessagesSearchEmojiStickerSetsRequest{}, r.messagesSearchStickerSetsBridged)
 	r.register(&tl.MessagesGetSplitRangesRequest{}, r.messagesGetSplitRanges)
 	r.register(&tl.MessagesGetOnlinesRequest{}, r.messagesGetOnlines)
 	r.register(&tl.MessagesGetEmojiKeywordsRequest{}, r.messagesGetEmojiKeywords)
@@ -140,8 +142,8 @@ func (r *Router) registerMessagesExt() {
 	r.register(&tl.MessagesGetEmojiURLRequest{}, r.messagesGetEmojiURL)
 	r.register(&tl.MessagesRequestUrlAuthRequest{}, r.messagesUrlAuthResult)
 	r.register(&tl.MessagesAcceptUrlAuthRequest{}, r.messagesUrlAuthResult)
-	r.register(&tl.MessagesGetOldFeaturedStickersRequest{}, r.messagesGetOldFeaturedStickers)
-	r.register(&tl.MessagesGetFeaturedEmojiStickersRequest{}, r.messagesGetFeaturedEmojiStickers)
+	r.register(&tl.MessagesGetOldFeaturedStickersRequest{}, r.messagesGetOldFeaturedStickersBridged)
+	r.register(&tl.MessagesGetFeaturedEmojiStickersRequest{}, r.messagesGetFeaturedEmojiStickersBridged)
 	r.register(&tl.MessagesGetDiscussionMessageRequest{}, r.messagesGetDiscussionMessage)
 	r.register(&tl.MessagesCheckHistoryImportRequest{}, r.messagesCheckHistoryImport)
 	r.register(&tl.MessagesInitHistoryImportRequest{}, r.messagesInitHistoryImport)
@@ -156,14 +158,14 @@ func (r *Router) registerMessagesExt() {
 	r.register(&tl.MessagesRequestMainWebViewRequest{}, r.messagesWebViewResult)
 	r.register(&tl.MessagesRequestChatJoinWebViewRequest{}, r.messagesWebViewResult)
 	r.register(&tl.MessagesSendWebViewResultMessageRequest{}, r.messagesSendWebViewResultMessage)
-	r.register(&tl.MessagesGetCustomEmojiDocumentsRequest{}, r.messagesGetCustomEmojiDocuments)
-	r.register(&tl.MessagesGetEmojiStickersRequest{}, r.messagesGetMaskStickers)
+	r.register(&tl.MessagesGetCustomEmojiDocumentsRequest{}, r.messagesGetCustomEmojiDocumentsBridged)
+	r.register(&tl.MessagesGetEmojiStickersRequest{}, r.messagesGetEmojiStickersBridged)
 	r.register(&tl.MessagesGetDefaultHistoryTTLRequest{}, r.messagesGetDefaultHistoryTTL)
 	r.register(&tl.MessagesGetEmojiGroupsRequest{}, r.messagesGetEmojiGroups)
 	r.register(&tl.MessagesGetEmojiStatusGroupsRequest{}, r.messagesGetEmojiGroups)
 	r.register(&tl.MessagesGetEmojiProfilePhotoGroupsRequest{}, r.messagesGetEmojiGroups)
 	r.register(&tl.MessagesGetEmojiStickerGroupsRequest{}, r.messagesGetEmojiGroups)
-	r.register(&tl.MessagesSearchCustomEmojiRequest{}, r.messagesSearchCustomEmoji)
+	r.register(&tl.MessagesSearchCustomEmojiRequest{}, r.messagesSearchCustomEmojiBridged)
 	r.register(&tl.MessagesGetBotAppRequest{}, r.messagesGetBotApp)
 	r.register(&tl.MessagesGetPinnedSavedDialogsRequest{}, r.messagesGetPinnedSavedDialogs)
 	r.register(&tl.MessagesGetSavedDialogsByIDRequest{}, r.messagesGetPinnedSavedDialogs)
@@ -175,7 +177,7 @@ func (r *Router) registerMessagesExt() {
 	r.register(&tl.MessagesGetSponsoredMessagesRequest{}, r.messagesGetSponsoredMessages)
 	r.register(&tl.MessagesSavePreparedInlineMessageRequest{}, r.messagesSavePreparedInlineMessage)
 	r.register(&tl.MessagesGetPreparedInlineMessageRequest{}, r.messagesGetPreparedInlineMessage)
-	r.register(&tl.MessagesSearchStickersRequest{}, r.messagesSearchStickers)
+	r.register(&tl.MessagesSearchStickersRequest{}, r.messagesSearchStickersBridged)
 	r.register(&tl.MessagesGetEmojiGameInfoRequest{}, r.messagesGetEmojiGameInfo)
 	r.register(&tl.MessagesSetBotGuestChatResultRequest{}, r.messagesSetBotGuestChatResult)
 	r.register(&tl.MessagesGetShareThemeBackdropsRequest{}, r.messagesGetShareThemeBackdrops)
@@ -297,6 +299,16 @@ func inputStickerSetID(iss tl.InputStickerSetClass) (int64, string) {
 		return s.Id, ""
 	case *tl.InputStickerSetShortName:
 		return 0, s.ShortName
+	case *tl.InputStickerSetAnimatedEmoji,
+		*tl.InputStickerSetAnimatedEmojiAnimations,
+		*tl.InputStickerSetDice,
+		*tl.InputStickerSetPremiumGifts,
+		*tl.InputStickerSetEmojiGenericAnimations,
+		*tl.InputStickerSetEmojiDefaultStatuses,
+		*tl.InputStickerSetEmojiDefaultTopicIcons,
+		*tl.InputStickerSetEmojiChannelDefaultStatuses,
+		*tl.InputStickerSetTonGifts:
+		return store.Default3DStickerSetID, store.Default3DStickerSetShortName
 	default:
 		return 0, ""
 	}
@@ -1265,6 +1277,33 @@ func (r *Router) messagesGetShareThemeBackdrops(_ context.Context, sc *session.S
 		return nil, err
 	}
 	return &tl.ShareThemeBackdropsNotModified{}, nil
+}
+
+func (r *Router) messagesStartBot(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
+	uid, err := requireAuth(sc)
+	if err != nil {
+		return nil, err
+	}
+	in := req.(*tl.MessagesStartBotRequest)
+	botID, err := resolveInputUserID(sc, in.Bot)
+	if err != nil || botID == 0 {
+		return nil, &session.RPCError{Code: 400, Message: "BOT_INVALID"}
+	}
+	pt, pid := store.PeerTypeUser, botID
+	if in.Peer != nil {
+		if rpt, rpid, perr := resolveInputPeer(sc, in.Peer); perr == nil && rpid != 0 {
+			pt, pid = rpt, rpid
+		}
+	}
+	cmd := "/start"
+	if s := strings.TrimSpace(in.StartParam); s != "" {
+		cmd = "/start " + s
+	}
+	rid := in.RandomId
+	if rid == 0 {
+		rid = time.Now().UnixNano()
+	}
+	return r.deliverMessage(ctx, sc, uid, pt, pid, rid, cmd, "", nil, nil, 0)
 }
 
 func (r *Router) messagesGetVoipModels(_ context.Context, sc *session.SessionContext, _ tl.Function) (tl.Object, error) {

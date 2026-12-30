@@ -133,7 +133,7 @@ func (r *Router) communitiesGetPeerLinkRequests(ctx context.Context, sc *session
 			}
 		case store.PeerTypeChat:
 			if c, err := r.store.GetChat(ctx, p.PeerID); err == nil && c != nil {
-				chats = append(chats, r.chatToTL(c, 1))
+				chats = append(chats, r.chatToTL(c, 1, uid))
 			}
 		case store.PeerTypeChannel:
 			if ch, err := r.store.GetChannel(ctx, p.PeerID); err == nil && ch != nil {

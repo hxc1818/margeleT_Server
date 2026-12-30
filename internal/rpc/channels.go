@@ -108,11 +108,34 @@ func (r *Router) channelsCreateChannel(ctx context.Context, sc *session.SessionC
 	}
 	r.store.LogChannelAdminAction(ctx, ch.ID, uid, "create_channel", map[string]any{"title": in.Title})
 	chTL := r.channelToTL(ch, 1, true)
-	return &tl.Updates{
-		Updates: []tl.UpdateClass{&tl.UpdateChannel{ChannelId: ch.ID}},
+	upds := []tl.UpdateClass{&tl.UpdateChannel{ChannelId: ch.ID}}
+	if mjson := r.marshalServiceMediaJSON(&tl.MessageActionChannelCreate{Title: ch.Title}); len(mjson) > 0 {
+		cm, pts, _, merr := r.store.SendChannelMessage(ctx, ch.ID, uid, "", "service", mjson, nil, 0, 0,
+			func(msg store.ChannelMessageRow, p int32) ([]byte, error) {
+				return tl.Marshal(&tl.UpdateNewChannelMessage{
+					Message:  r.channelMessageToTL(msg, ch, 0),
+					Pts:      p,
+					PtsCount: 1,
+				})
+			})
+		if merr == nil {
+			upds = append(upds, &tl.UpdateNewChannelMessage{
+				Message:  r.channelMessageToTL(cm, ch, uid),
+				Pts:      pts,
+				PtsCount: 1,
+			})
+		}
+	}
+	now := int32(time.Now().Unix())
+	resp := &tl.Updates{
+		Updates: upds,
 		Chats:   []tl.ChatClass{chTL},
-		Date:    int32(time.Now().Unix()),
-	}, nil
+		Date:    now,
+	}
+	if r.bus != nil && sc != nil {
+		r.bus.PublishToUser(uid, sc.AuthKeyID, resp)
+	}
+	return resp, nil
 }
 
 func (r *Router) channelsGetChannels(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -311,12 +334,81 @@ func (r *Router) channelsInviteToChannel(ctx context.Context, sc *session.Sessio
 	if err != nil {
 		return nil, err
 	}
+	var added []int64
 	for _, iu := range in.Users {
-		if targetID, err := resolveInputUserID(sc, iu); err == nil {
+		if targetID, err := resolveInputUserID(sc, iu); err == nil && targetID != 0 {
 			_ = r.store.JoinChannel(ctx, chID, targetID, uid)
+			added = append(added, targetID)
 		}
 	}
-	return &tl.MessagesInvitedUsers{Updates: r.channelUpdatesResp(ctx, uid, chID)}, nil
+	ch, _ := r.store.GetChannel(ctx, chID)
+	cnt, _ := r.store.CountChannelParticipants(ctx, chID)
+	now := int32(time.Now().Unix())
+	upds := []tl.UpdateClass{&tl.UpdateChannel{ChannelId: chID}}
+	var svcCM *store.ChannelMessageRow
+	var svcPTS int32
+	var memberIDs []int64
+	if ch != nil && ch.Megagroup && len(added) > 0 {
+		if mjson := r.marshalServiceMediaJSON(&tl.MessageActionChatAddUser{Users: added}); len(mjson) > 0 {
+			cm, pts, mids, merr := r.store.SendChannelMessage(ctx, chID, uid, "", "service", mjson, nil, 0, 0,
+				func(msg store.ChannelMessageRow, p int32) ([]byte, error) {
+					return tl.Marshal(&tl.UpdateNewChannelMessage{
+						Message:  r.channelMessageToTL(msg, ch, 0),
+						Pts:      p,
+						PtsCount: 1,
+					})
+				})
+			if merr == nil {
+				svcCM = &cm
+				svcPTS = pts
+				memberIDs = mids
+				upds = append(upds, &tl.UpdateNewChannelMessage{
+					Message:  r.channelMessageToTL(cm, ch, uid),
+					Pts:      pts,
+					PtsCount: 1,
+				})
+			}
+		}
+	}
+	if r.bus != nil && ch != nil {
+		notifySet := make(map[int64]bool)
+		for _, id := range added {
+			notifySet[id] = true
+		}
+		for _, id := range memberIDs {
+			notifySet[id] = true
+		}
+		for targetID := range notifySet {
+			tUpds := []tl.UpdateClass{&tl.UpdateChannel{ChannelId: chID}}
+			if svcCM != nil {
+				tUpds = append(tUpds, &tl.UpdateNewChannelMessage{
+					Message:  r.channelMessageToTL(*svcCM, ch, targetID),
+					Pts:      svcPTS,
+					PtsCount: 1,
+				})
+			}
+			excl := int64(0)
+			if targetID == uid && sc != nil {
+				excl = sc.AuthKeyID
+			}
+			r.bus.PublishToUser(targetID, excl, &tl.Updates{
+				Updates: tUpds,
+				Chats:   []tl.ChatClass{r.channelToTL(ch, cnt, ch.CreatorID == targetID)},
+				Date:    now,
+			})
+		}
+	}
+	var chats []tl.ChatClass
+	if ch != nil {
+		chats = append(chats, r.channelToTL(ch, cnt, ch.CreatorID == uid))
+	}
+	return &tl.MessagesInvitedUsers{
+		Updates: &tl.Updates{
+			Updates: upds,
+			Chats:   chats,
+			Date:    now,
+		},
+	}, nil
 }
 
 func (r *Router) channelsEditAdmin(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
@@ -473,7 +565,8 @@ func (r *Router) channelsReadHistory(ctx context.Context, sc *session.SessionCon
 }
 
 func (r *Router) channelsDeleteMessages(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
 	in := req.(*tl.ChannelsDeleteMessagesRequest)
@@ -481,9 +574,20 @@ func (r *Router) channelsDeleteMessages(ctx context.Context, sc *session.Session
 	if err != nil {
 		return nil, err
 	}
-	pts, err := r.store.DeleteChannelMessages(ctx, chID, in.Id)
+	pts, deletedIDs, memberIDs, err := r.store.DeleteChannelMessagesWithMembers(ctx, chID, in.Id)
 	if err != nil {
 		return nil, &session.RPCError{Code: 500, Message: "INTERNAL_ERROR"}
+	}
+	if r.bus != nil && len(deletedIDs) > 0 {
+		now := int32(time.Now().Unix())
+		upd := &tl.UpdateDeleteChannelMessages{ChannelId: chID, Messages: deletedIDs, Pts: pts, PtsCount: 1}
+		for _, mid := range memberIDs {
+			excl := int64(0)
+			if mid == uid && sc != nil {
+				excl = sc.AuthKeyID
+			}
+			r.bus.PublishToUser(mid, excl, &tl.Updates{Updates: []tl.UpdateClass{upd}, Date: now})
+		}
 	}
 	return &tl.MessagesAffectedMessages{Pts: pts, PtsCount: 1}, nil
 }
@@ -508,8 +612,9 @@ func (r *Router) channelsGetMessages(ctx context.Context, sc *session.SessionCon
 	rows, _ := r.store.GetChannelMessagesByIDs(ctx, chID, ids)
 	msgs := make([]tl.MessageClass, 0, len(rows))
 	for _, m := range rows {
-		msgs = append(msgs, r.channelMessageToTL(m, ch))
+		msgs = append(msgs, r.channelMessageToTL(m, ch, uid))
 	}
+	r.hydrateMessageReactions(ctx, uid, msgs)
 	var chats []tl.ChatClass
 	if ch != nil {
 		chats = append(chats, r.channelToTL(ch, 1, ch.CreatorID == uid))
@@ -635,9 +740,24 @@ func (r *Router) channelsDeleteHistory(ctx context.Context, sc *session.SessionC
 	if err != nil {
 		return nil, err
 	}
-	deleted, _ := r.store.DeleteChannelHistory(ctx, chID, in.MaxId)
-	r.store.LogChannelAdminAction(ctx, chID, uid, "delete_history", map[string]any{"max_id": in.MaxId, "deleted": deleted})
-	return r.channelUpdatesResp(ctx, uid, chID), nil
+	deletedIDs, pts, memberIDs, _ := r.store.DeleteChannelHistoryWithMembers(ctx, chID, in.MaxId)
+	r.store.LogChannelAdminAction(ctx, chID, uid, "delete_history", map[string]any{"max_id": in.MaxId, "deleted": len(deletedIDs)})
+	now := int32(time.Now().Unix())
+	upd := &tl.UpdateDeleteChannelMessages{ChannelId: chID, Messages: deletedIDs, Pts: pts, PtsCount: 1}
+	if r.bus != nil && len(deletedIDs) > 0 {
+		for _, mid := range memberIDs {
+			excl := int64(0)
+			if mid == uid && sc != nil {
+				excl = sc.AuthKeyID
+			}
+			r.bus.PublishToUser(mid, excl, &tl.Updates{Updates: []tl.UpdateClass{upd}, Date: now})
+		}
+	}
+	resp := r.channelUpdatesResp(ctx, uid, chID)
+	if u, ok := resp.(*tl.Updates); ok && len(deletedIDs) > 0 {
+		u.Updates = append([]tl.UpdateClass{upd}, u.Updates...)
+	}
+	return resp, nil
 }
 
 func (r *Router) channelsToggleBoolField(sqlSet string) HandlerFunc {
@@ -1046,7 +1166,7 @@ func (r *Router) channelsSearchPosts(ctx context.Context, sc *session.SessionCon
 				chats = append(chats, r.channelToTL(ch, 1, ch.CreatorID == uid))
 			}
 		}
-		msgs = append(msgs, r.channelMessageToTL(m, ch))
+		msgs = append(msgs, r.channelMessageToTL(m, ch, uid))
 	}
 	return &tl.MessagesMessagesSlice{Count: int32(len(msgs)), Messages: msgs, Chats: chats}, nil
 }

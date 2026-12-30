@@ -157,6 +157,78 @@ func (r *Router) buildMessageReactions(ctx context.Context, pt int16, pid int64,
 	}
 }
 
+func (r *Router) hydrateMessageReactions(ctx context.Context, viewerID int64, msgs []tl.MessageClass) {
+	type peerKey struct {
+		pt  int16
+		pid int64
+	}
+	pinCheck := make(map[peerKey][]int32)
+	msgRefs := make([]struct {
+		pk  peerKey
+		msg *tl.Message
+	}, 0, len(msgs))
+
+	for _, mc := range msgs {
+		m, ok := mc.(*tl.Message)
+		if !ok || m == nil || m.PeerId == nil {
+			continue
+		}
+		var pt int16
+		var pid int64
+		switch p := m.PeerId.(type) {
+		case *tl.PeerUser:
+			pt, pid = store.PeerTypeUser, p.UserId
+		case *tl.PeerChat:
+			pt, pid = store.PeerTypeChat, p.ChatId
+		case *tl.PeerChannel:
+			pt, pid = store.PeerTypeChannel, p.ChannelId
+		}
+		if pt == 0 || pid == 0 {
+			continue
+		}
+		pk := peerKey{pt: pt, pid: pid}
+		if !m.Pinned {
+			pinCheck[pk] = append(pinCheck[pk], m.Id)
+		}
+		msgRefs = append(msgRefs, struct {
+			pk  peerKey
+			msg *tl.Message
+		}{pk: pk, msg: m})
+
+		rows, _ := r.store.GetMessageReactions(ctx, pt, pid, m.Id, viewerID)
+		if len(rows) == 0 {
+			continue
+		}
+		counts := make([]tl.ReactionCountClass, 0, len(rows))
+		for i, row := range rows {
+			var order *int32
+			if row.Chosen {
+				order = tl.Ptr(int32(i))
+			}
+			counts = append(counts, &tl.ReactionCount{
+				ChosenOrder: order,
+				Reaction:    keyToTLReaction(row.Reaction),
+				Count:       row.Count,
+			})
+		}
+		m.Reactions = &tl.MessageReactions{
+			CanSeeList: true,
+			Results:    counts,
+		}
+	}
+
+	pinnedByPeer := make(map[peerKey]map[int32]bool, len(pinCheck))
+	for pk, ids := range pinCheck {
+		pinSet, _ := r.store.ListPinnedMsgIDs(ctx, pk.pt, pk.pid, ids)
+		pinnedByPeer[pk] = pinSet
+	}
+	for _, ref := range msgRefs {
+		if !ref.msg.Pinned && pinnedByPeer[ref.pk][ref.msg.Id] {
+			ref.msg.Pinned = true
+		}
+	}
+}
+
 func (r *Router) messagesSendReaction(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
 	uid, err := requireAuth(sc)
 	if err != nil {
@@ -171,6 +243,7 @@ func (r *Router) messagesSendReaction(ctx context.Context, sc *session.SessionCo
 	if in.Reaction != nil && len(*in.Reaction) > 0 {
 		rx = reactionToKey((*in.Reaction)[0])
 	}
+	// Resolve canonical reaction key owner for 1:1/basic chat vs direct peer ID for channels.
 	_ = r.store.SetReaction(ctx, pt, pid, in.MsgId, uid, rx)
 	tlRx := r.buildMessageReactions(ctx, pt, pid, in.MsgId, uid)
 	upd := &tl.UpdateMessageReactions{
@@ -179,15 +252,67 @@ func (r *Router) messagesSendReaction(ctx context.Context, sc *session.SessionCo
 		Reactions: tlRx,
 	}
 	now := int32(time.Now().Unix())
-	if r.bus != nil && pt == store.PeerTypeUser && pid != uid {
-		r.bus.PublishToUser(pid, 0, &tl.Updates{
-			Updates: []tl.UpdateClass{&tl.UpdateMessageReactions{
-				Peer:      &tl.PeerUser{UserId: uid},
-				MsgId:     in.MsgId,
-				Reactions: r.buildMessageReactions(ctx, pt, pid, in.MsgId, pid),
-			}},
-			Date: now,
-		})
+	if r.bus != nil && sc != nil {
+		r.bus.PublishToUser(uid, sc.AuthKeyID, &tl.Updates{Updates: []tl.UpdateClass{upd}, Date: now})
+	}
+	switch pt {
+	case store.PeerTypeUser:
+		if pid != uid {
+			cpID := r.store.FindCounterpartMsgID(ctx, uid, pt, pid, in.MsgId, pid)
+			if cpID == 0 {
+				cpID = in.MsgId
+			}
+			_ = r.store.SetReaction(ctx, store.PeerTypeUser, uid, cpID, uid, rx)
+			if r.bus != nil {
+				r.bus.PublishToUser(pid, 0, &tl.Updates{
+					Updates: []tl.UpdateClass{&tl.UpdateMessageReactions{
+						Peer:      &tl.PeerUser{UserId: uid},
+						MsgId:     cpID,
+						Reactions: r.buildMessageReactions(ctx, store.PeerTypeUser, uid, cpID, pid),
+					}},
+					Date: now,
+				})
+			}
+		}
+	case store.PeerTypeChat:
+		parts, _ := r.store.GetChatParticipants(ctx, pid)
+		for _, p := range parts {
+			if p.UserID == uid {
+				continue
+			}
+			cpID := r.store.FindCounterpartMsgID(ctx, uid, pt, pid, in.MsgId, p.UserID)
+			if cpID == 0 {
+				cpID = in.MsgId
+			}
+			_ = r.store.SetReaction(ctx, store.PeerTypeChat, pid, cpID, uid, rx)
+			if r.bus != nil {
+				r.bus.PublishToUser(p.UserID, 0, &tl.Updates{
+					Updates: []tl.UpdateClass{&tl.UpdateMessageReactions{
+						Peer:      &tl.PeerChat{ChatId: pid},
+						MsgId:     cpID,
+						Reactions: r.buildMessageReactions(ctx, store.PeerTypeChat, pid, cpID, p.UserID),
+					}},
+					Date: now,
+				})
+			}
+		}
+	case store.PeerTypeChannel:
+		if r.bus != nil {
+			parts, _ := r.store.GetChannelParticipants(ctx, pid, 200)
+			for _, p := range parts {
+				if p.UserID == uid {
+					continue
+				}
+				r.bus.PublishToUser(p.UserID, 0, &tl.Updates{
+					Updates: []tl.UpdateClass{&tl.UpdateMessageReactions{
+						Peer:      &tl.PeerChannel{ChannelId: pid},
+						MsgId:     in.MsgId,
+						Reactions: r.buildMessageReactions(ctx, pt, pid, in.MsgId, p.UserID),
+					}},
+					Date: now,
+				})
+			}
+		}
 	}
 	return &tl.Updates{Updates: []tl.UpdateClass{upd}, Date: now}, nil
 }
@@ -791,7 +916,7 @@ func (r *Router) messagesImportChatInvite(ctx context.Context, sc *session.Sessi
 		_ = r.store.AddChatUser(ctx, row.PeerID, uid, row.AdminID)
 		if c, _ := r.store.GetChat(ctx, row.PeerID); c != nil {
 			parts, _ := r.store.GetChatParticipants(ctx, c.ID)
-			chats = append(chats, r.chatToTL(c, int32(len(parts))))
+			chats = append(chats, r.chatToTL(c, int32(len(parts)), uid))
 		}
 	}
 	return &tl.MessagesChatInviteJoinResultOk{
@@ -1430,7 +1555,13 @@ func (r *Router) messagesSendMultiMedia(ctx context.Context, sc *session.Session
 		if !ok {
 			continue
 		}
-		res, err := r.deliverMessage(ctx, sc, uid, pt, pid, sm.RandomId, sm.Message, "media", nil, replyTo)
+		mediaType, meta, merr := r.resolveInputMedia(ctx, sc.AuthKeyID, uid, pt, pid, sm.Media)
+		if merr != nil {
+			continue
+		}
+		mediaJSON, _ := json.Marshal(meta)
+		entJSON := encodeEntities(sm.Entities)
+		res, err := r.deliverMessage(ctx, sc, uid, pt, pid, sm.RandomId, sm.Message, mediaType, mediaJSON, entJSON, replyTo)
 		if err != nil {
 			continue
 		}
@@ -1510,7 +1641,7 @@ func (r *Router) messagesSendScheduledMessages(ctx context.Context, sc *session.
 	var allUpdates []tl.UpdateClass
 	for i, row := range rows {
 		rnd := time.Now().UnixNano() + int64(row.MsgID) + int64(i)
-		res, derr := r.deliverMessage(ctx, sc, uid, pt, pid, rnd, row.Message, "", nil, 0)
+		res, derr := r.deliverMessage(ctx, sc, uid, pt, pid, rnd, row.Message, "", nil, nil, 0)
 		if derr == nil {
 			if upd, ok := res.(*tl.Updates); ok {
 				allUpdates = append(allUpdates, upd.Updates...)
@@ -1551,7 +1682,8 @@ func (r *Router) messagesDeleteScheduledMessages(ctx context.Context, sc *sessio
 }
 
 func (r *Router) messagesUpdatePinnedMessage(ctx context.Context, sc *session.SessionContext, req tl.Function) (tl.Object, error) {
-	if _, err := requireAuth(sc); err != nil {
+	uid, err := requireAuth(sc)
+	if err != nil {
 		return nil, err
 	}
 	in := req.(*tl.MessagesUpdatePinnedMessageRequest)
@@ -1560,28 +1692,91 @@ func (r *Router) messagesUpdatePinnedMessage(ctx context.Context, sc *session.Se
 		return nil, err
 	}
 	pinned := !in.Unpin
-	_ = r.store.SetMessagePinned(ctx, pt, pid, in.Id, pinned)
+	_ = r.store.SetMessagePinnedForOwner(ctx, uid, pt, pid, in.Id, pinned)
+	now := int32(time.Now().Unix())
+	pts := int32(1)
+	if u, uerr := r.store.GetUserByID(ctx, uid); uerr == nil && u != nil && u.PTS > 0 {
+		pts = u.PTS
+	}
 	var upd tl.UpdateClass
 	if pt == store.PeerTypeChannel {
 		upd = &tl.UpdatePinnedChannelMessages{
 			Pinned:    pinned,
 			ChannelId: pid,
 			Messages:  []int32{in.Id},
-			Pts:       1,
+			Pts:       pts,
 			PtsCount:  1,
+		}
+		if r.bus != nil {
+			parts, _ := r.store.GetChannelParticipants(ctx, pid, 200)
+			for _, p := range parts {
+				excl := int64(0)
+				if p.UserID == uid && sc != nil {
+					excl = sc.AuthKeyID
+				}
+				r.bus.PublishToUser(p.UserID, excl, &tl.Updates{Updates: []tl.UpdateClass{upd}, Date: now})
+			}
 		}
 	} else {
 		upd = &tl.UpdatePinnedMessages{
 			Pinned:   pinned,
 			Peer:     peerToTL(pt, pid),
 			Messages: []int32{in.Id},
-			Pts:      1,
+			Pts:      pts,
 			PtsCount: 1,
+		}
+		if r.bus != nil && sc != nil {
+			r.bus.PublishToUser(uid, sc.AuthKeyID, &tl.Updates{Updates: []tl.UpdateClass{upd}, Date: now})
+		}
+		if !in.PmOneside {
+			if pt == store.PeerTypeUser && pid != uid {
+				cpID := r.store.FindCounterpartMsgID(ctx, uid, pt, pid, in.Id, pid)
+				if cpID == 0 {
+					cpID = in.Id
+				}
+				_ = r.store.SetMessagePinnedForOwner(ctx, pid, store.PeerTypeUser, uid, cpID, pinned)
+				if r.bus != nil {
+					r.bus.PublishToUser(pid, 0, &tl.Updates{
+						Updates: []tl.UpdateClass{&tl.UpdatePinnedMessages{
+							Pinned:   pinned,
+							Peer:     &tl.PeerUser{UserId: uid},
+							Messages: []int32{cpID},
+							Pts:      1,
+							PtsCount: 1,
+						}},
+						Date: now,
+					})
+				}
+			} else if pt == store.PeerTypeChat {
+				parts, _ := r.store.GetChatParticipants(ctx, pid)
+				for _, p := range parts {
+					if p.UserID == uid {
+						continue
+					}
+					cpID := r.store.FindCounterpartMsgID(ctx, uid, pt, pid, in.Id, p.UserID)
+					if cpID == 0 {
+						cpID = in.Id
+					}
+					_ = r.store.SetMessagePinnedForOwner(ctx, p.UserID, store.PeerTypeChat, pid, cpID, pinned)
+					if r.bus != nil {
+						r.bus.PublishToUser(p.UserID, 0, &tl.Updates{
+							Updates: []tl.UpdateClass{&tl.UpdatePinnedMessages{
+								Pinned:   pinned,
+								Peer:     &tl.PeerChat{ChatId: pid},
+								Messages: []int32{cpID},
+								Pts:      1,
+								PtsCount: 1,
+							}},
+							Date: now,
+						})
+					}
+				}
+			}
 		}
 	}
 	return &tl.Updates{
 		Updates: []tl.UpdateClass{upd},
-		Date:    int32(time.Now().Unix()),
+		Date:    now,
 	}, nil
 }
 
@@ -1626,7 +1821,7 @@ func (r *Router) messagesEditChatPhoto(ctx context.Context, sc *session.SessionC
 	var chats []tl.ChatClass
 	if c != nil {
 		parts, _ := r.store.GetChatParticipants(ctx, c.ID)
-		chats = append(chats, r.chatToTL(c, int32(len(parts))))
+		chats = append(chats, r.chatToTL(c, int32(len(parts)), uid))
 	}
 	return &tl.Updates{
 		Updates: []tl.UpdateClass{&tl.UpdateChat{ChatId: in.ChatId}},

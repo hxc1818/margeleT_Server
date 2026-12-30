@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"math/bits"
 	"strings"
 	"testing"
 
@@ -322,6 +323,170 @@ func TestParseTONTransferBOCPrioritizesStartZeroOverSignatureFalsePositive(t *te
 	gotDest, gotAmt, _, ok := ParseTONTransferBOC(multi)
 	if !ok || gotDest != destUQ || gotAmt != wantAmount {
 		t.Fatalf("expected real cell1 transfer (%s, %d), got ok=%v dest=%q amt=%d", destUQ, wantAmount, ok, gotDest, gotAmt)
+	}
+}
+
+func buildStrictMessageRelaxedCell(destUQ string, amountNano int64) []byte {
+	b, _ := base64.RawURLEncoding.DecodeString(destUQ)
+	wc := b[1]
+	destHash := b[2:34]
+	var bitBuf []byte
+	var cur byte
+	var curBits int
+	pushBit := func(bit uint64) {
+		cur = (cur << 1) | byte(bit&1)
+		curBits++
+		if curBits == 8 {
+			bitBuf = append(bitBuf, cur)
+			cur = 0
+			curBits = 0
+		}
+	}
+	pushBits := func(val uint64, n int) {
+		for i := n - 1; i >= 0; i-- {
+			pushBit((val >> i) & 1)
+		}
+	}
+	// int_msg_info$0, ihr_disabled=1, bounce=1, bounced=0, src=addr_none$00
+	pushBits(0b011000, 6)
+	// dest = addr_std$10, anycast=0, wc, 256-bit hash
+	pushBits(0b100, 3)
+	pushBits(uint64(wc), 8)
+	for _, x := range destHash {
+		pushBits(uint64(x), 8)
+	}
+	// value:Coins (50_000_000_000 = 5 bytes)
+	amt := uint64(amountNano)
+	gb := (bits.Len64(amt) + 7) / 8
+	if gb == 0 {
+		gb = 1
+	}
+	pushBits(uint64(gb), 4)
+	pushBits(amt, gb*8)
+	// extra_currencies=0(1), ihr_fee=0(4), fwd_fee=0(4), created_lt=0(64), created_at=0(32)
+	pushBit(0)
+	pushBits(0, 4)
+	pushBits(0, 4)
+	pushBits(0, 64)
+	pushBits(0, 32)
+	// init=0(1), body=0(1)
+	pushBit(0)
+	pushBit(0)
+	padded := false
+	if curBits > 0 {
+		padded = true
+		pushBit(1)
+		for curBits != 0 {
+			pushBit(0)
+		}
+	}
+	d2 := byte(len(bitBuf) * 2)
+	if padded {
+		d2--
+	}
+	return append([]byte{0x00, d2}, bitBuf...)
+}
+
+func TestParseTONTransferBOCStrictMessageRelaxedAndBodyHash(t *testing.T) {
+	destUQ, _, err := DeriveWalletRev00Address(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	senderUQ, _, err := DeriveWalletRev00Address(bytesRepeatByte(0x22, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	senderRaw, _ := base64.RawURLEncoding.DecodeString(senderUQ)
+	senderHash := senderRaw[2:34]
+
+	// Build ext_in_msg_info$10 || addr_none$00 || addr_std$10(wc=0,senderHash) || import_fee=0(4) || hasInit=1(^Cell) || body=1(^Cell)
+	var rBuf []byte
+	var cur byte
+	var cb int
+	pBit := func(bit uint64) {
+		cur = (cur << 1) | byte(bit&1)
+		cb++
+		if cb == 8 {
+			rBuf = append(rBuf, cur)
+			cur = 0
+			cb = 0
+		}
+	}
+	pBits := func(val uint64, n int) {
+		for i := n - 1; i >= 0; i-- {
+			pBit((val >> i) & 1)
+		}
+	}
+	pBits(0b1000100, 7) // ext_in_msg_info$10 + src=addr_none$00 + dst=addr_std$10 + anycast=0
+	pBits(0, 8)
+	for _, x := range senderHash {
+		pBits(uint64(x), 8)
+	}
+	pBits(0, 4)         // import_fee=0
+	pBit(1)             // hasInit=1
+	pBit(1)             // init=^StateInit
+	pBit(1)             // body=^Body
+	padded := cb > 0
+	if cb > 0 {
+		pBit(1)
+		for cb != 0 {
+			pBit(0)
+		}
+	}
+	rd2 := byte(len(rBuf) * 2)
+	if padded {
+		rd2--
+	}
+	// cell0 refs: cell1(stateInit decoy), cell2(ext body with 64-byte sig + bogus bytes that look huge)
+	cell0 := append([]byte{0x02, rd2}, rBuf...)
+	cell0 = append(cell0, 1, 2)
+
+	// cell1: StateInit decoy
+	statePayload := bytesRepeatByte(0x11, 36)
+	cell1 := append([]byte{0x00, byte(len(statePayload) * 2)}, statePayload...)
+
+	// cell2: wallet external signed body -> contains 64-byte signature matching a huge bogus amount in heuristic pass + ref to cell3 (OutList/MessageRelaxed)
+	decoySingle := BuildTestTransferBOC(destUQ, 900_000_000_000_000) // huge 900k GRAM at offset 0 of cell2
+	cell2Data := append([]byte(nil), decoySingle[14:]...)
+	cell2 := append([]byte{0x01, decoySingle[13]}, cell2Data...)
+	cell2 = append(cell2, 3)
+
+	// cell3: strict MessageRelaxed for exact 50 GRAM
+	const wantNano = int64(50_000_000_000)
+	cell3 := buildStrictMessageRelaxedCell(destUQ, wantNano)
+
+	totSize := len(cell0) + len(cell1) + len(cell2) + len(cell3)
+	var hdr [12]byte
+	binary.BigEndian.PutUint32(hdr[0:4], 0xb5ee9c72)
+	hdr[4] = 0x01
+	hdr[5] = 0x02
+	hdr[6] = 4
+	hdr[7] = 1
+	hdr[8] = 0
+	binary.BigEndian.PutUint16(hdr[9:11], uint16(totSize))
+	hdr[11] = 0
+
+	var boc []byte
+	boc = append(boc, hdr[:]...)
+	boc = append(boc, cell0...)
+	boc = append(boc, cell1...)
+	boc = append(boc, cell2...)
+	boc = append(boc, cell3...)
+
+	gotDest, gotAmt, _, ok := ParseTONTransferBOC(boc)
+	if !ok || gotDest != destUQ || gotAmt != wantNano {
+		t.Fatalf("Pass 0 strict MessageRelaxed failed: ok=%v dest=%q (want %q) amt=%d (want %d)", ok, gotDest, destUQ, gotAmt, wantNano)
+	}
+
+	bodyHashB64, okBH := ComputeTONMessageBodyHashB64(boc)
+	if !okBH || bodyHashB64 == "" {
+		t.Fatalf("ComputeTONMessageBodyHashB64 failed: ok=%v hash=%q", okBH, bodyHashB64)
+	}
+	cells, _, _ := parseBOCCells(boc)
+	hashes, _ := computeCellReprHashes(cells)
+	wantHashB64 := base64.StdEncoding.EncodeToString(hashes[2][:])
+	if bodyHashB64 != wantHashB64 {
+		t.Fatalf("body hash mismatch: got %s, want %s", bodyHashB64, wantHashB64)
 	}
 }
 

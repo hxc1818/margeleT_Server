@@ -669,6 +669,13 @@ func (s *Store) CreateChat(ctx context.Context, creatorID int64, title string, m
 		return nil, nil, err
 	}
 	parts = append(parts, ChatParticipantRow{ChatID: chatID, UserID: creatorID, InviterID: creatorID, Role: "creator", Date: c.Date})
+	_, err = tx.Exec(ctx, `
+		INSERT INTO dialogs (user_id, peer_type, peer_id, top_message_id, updated_at)
+		VALUES ($1, $2, $3, 0, NOW()) ON CONFLICT DO NOTHING
+	`, creatorID, PeerTypeChat, chatID)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	for _, uid := range memberIDs {
 		if uid == 0 || seen[uid] {
@@ -678,6 +685,13 @@ func (s *Store) CreateChat(ctx context.Context, creatorID int64, title string, m
 		_, err = tx.Exec(ctx, `
 			INSERT INTO chat_participants (chat_id, user_id, inviter_id, role) VALUES ($1, $2, $3, 'member')
 		`, chatID, uid, creatorID)
+		if err != nil {
+			return nil, nil, err
+		}
+		_, err = tx.Exec(ctx, `
+			INSERT INTO dialogs (user_id, peer_type, peer_id, top_message_id, updated_at)
+			VALUES ($1, $2, $3, 0, NOW()) ON CONFLICT DO NOTHING
+		`, uid, PeerTypeChat, chatID)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -753,6 +767,14 @@ func (s *Store) AddChatUser(ctx context.Context, chatID, userID, inviterID int64
 		INSERT INTO chat_participants (chat_id, user_id, inviter_id, role)
 		VALUES ($1, $2, $3, 'member') ON CONFLICT (chat_id, user_id) DO NOTHING
 	`, chatID, userID, inviterID)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO dialogs (user_id, peer_type, peer_id, top_message_id, updated_at)
+		VALUES ($1, $2, $3, COALESCE((SELECT MAX(msg_id) FROM messages WHERE owner_id = $1 AND peer_type = $2 AND peer_id = $3 AND NOT deleted), 0), NOW())
+		ON CONFLICT DO NOTHING
+	`, userID, PeerTypeChat, chatID)
 	if err != nil {
 		return err
 	}
@@ -1112,81 +1134,479 @@ func (s *Store) GetMessagesByIDs(ctx context.Context, ownerID int64, msgIDs []in
 	return out, rows.Err()
 }
 
+// DeletedPeerBatch holds message IDs deleted in a peer's own mailbox and the resulting PTS.
+type DeletedPeerBatch struct {
+	OwnerID int64
+	MsgIDs  []int32
+	PTS     int32
+}
+
+type peerKey struct {
+	OwnerID  int64
+	PeerType int16
+	PeerID   int64
+}
+
+func recomputeDialogTopMsgTx(ctx context.Context, tx pgx.Tx, ownerID int64, peerType int16, peerID int64) error {
+	_, err := tx.Exec(ctx, `
+		UPDATE dialogs SET
+			top_message_id = COALESCE((
+				SELECT MAX(msg_id) FROM messages
+				WHERE owner_id = $1 AND peer_type = $2 AND peer_id = $3 AND NOT deleted
+			), 0),
+			updated_at = NOW()
+		WHERE user_id = $1 AND peer_type = $2 AND peer_id = $3
+	`, ownerID, peerType, peerID)
+	return err
+}
+
+func recordPTSDeleteUpdateTx(ctx context.Context, tx pgx.Tx, ownerID int64, deletedIDs []int32) (int32, error) {
+	var pts int32
+	if err := tx.QueryRow(ctx, `UPDATE users SET pts = pts + 1 WHERE id = $1 RETURNING pts`, ownerID).Scan(&pts); err != nil {
+		return 0, err
+	}
+	if len(deletedIDs) > 0 {
+		if updBytes, err := tl.Marshal(&tl.UpdateDeleteMessages{
+			Messages: deletedIDs,
+			Pts:      pts,
+			PtsCount: 1,
+		}); err == nil && len(updBytes) > 0 {
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO pts_updates (user_id, pts, update_tl, date) VALUES ($1, $2, $3, NOW())
+			`, ownerID, pts, updBytes); err != nil {
+				return 0, err
+			}
+		}
+	}
+	return pts, nil
+}
+
+// EditMessage updates text for compatibility callers without entity or peer broadcast hooks.
 func (s *Store) EditMessage(ctx context.Context, ownerID int64, msgID int32, newText string) (MessageRow, int32, error) {
+	m, pts, _, err := s.EditMessageWithPeers(ctx, ownerID, msgID, newText, nil, nil)
+	return m, pts, err
+}
+
+// EditMessageWithPeers edits a message in ownerID's mailbox and mirrors the edit to peers' mailboxes.
+func (s *Store) EditMessageWithPeers(
+	ctx context.Context,
+	ownerID int64,
+	msgID int32,
+	newText string,
+	entitiesJSON []byte,
+	buildUpdate func(ownerID int64, msg MessageRow, pts int32) ([]byte, error),
+) (MessageRow, int32, []DeliveryResult, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return MessageRow{}, 0, err
+		return MessageRow{}, 0, nil, err
 	}
 	defer tx.Rollback(ctx)
 	now := time.Now().UTC()
 
-	m, err := scanMessage(tx.QueryRow(ctx, `
-		UPDATE messages SET message = $3, edit_date = $4
-		WHERE owner_id = $1 AND msg_id = $2 AND NOT deleted
-		RETURNING `+msgSelectCols, ownerID, msgID, newText, now))
+	var m MessageRow
+	if len(entitiesJSON) > 0 {
+		m, err = scanMessage(tx.QueryRow(ctx, `
+			UPDATE messages SET message = $3, entities_json = $4, edit_date = $5
+			WHERE owner_id = $1 AND msg_id = $2 AND NOT deleted
+			RETURNING `+msgSelectCols, ownerID, msgID, newText, entitiesJSON, now))
+	} else {
+		m, err = scanMessage(tx.QueryRow(ctx, `
+			UPDATE messages SET message = $3, edit_date = $4
+			WHERE owner_id = $1 AND msg_id = $2 AND NOT deleted
+			RETURNING `+msgSelectCols, ownerID, msgID, newText, now))
+	}
 	if err != nil {
-		return MessageRow{}, 0, err
+		return MessageRow{}, 0, nil, err
 	}
 	var pts int32
-	err = tx.QueryRow(ctx, `UPDATE users SET pts = pts + 1 WHERE id = $1 RETURNING pts`, ownerID).Scan(&pts)
-	if err != nil {
-		return MessageRow{}, 0, err
+	if err := tx.QueryRow(ctx, `UPDATE users SET pts = pts + 1 WHERE id = $1 RETURNING pts`, ownerID).Scan(&pts); err != nil {
+		return MessageRow{}, 0, nil, err
 	}
+	if buildUpdate != nil {
+		if updBytes, uerr := buildUpdate(ownerID, m, pts); uerr == nil && len(updBytes) > 0 {
+			if _, err := tx.Exec(ctx, `INSERT INTO pts_updates (user_id, pts, update_tl, date) VALUES ($1, $2, $3, $4)`, ownerID, pts, updBytes, now); err != nil {
+				return MessageRow{}, 0, nil, err
+			}
+		}
+	}
+
+	var peerEdits []DeliveryResult
+	if m.PeerType == PeerTypeUser && m.PeerID != ownerID && m.FromID == ownerID {
+		var rows pgx.Rows
+		if m.RandomID != 0 {
+			if len(entitiesJSON) > 0 {
+				rows, err = tx.Query(ctx, `
+					UPDATE messages SET message = $5, entities_json = $6, edit_date = $7
+					WHERE owner_id = $1 AND peer_type = $2 AND peer_id = $3 AND random_id = $4 AND from_id = $3 AND NOT deleted
+					RETURNING `+msgSelectCols, m.PeerID, PeerTypeUser, ownerID, m.RandomID, newText, entitiesJSON, now)
+			} else {
+				rows, err = tx.Query(ctx, `
+					UPDATE messages SET message = $5, edit_date = $6
+					WHERE owner_id = $1 AND peer_type = $2 AND peer_id = $3 AND random_id = $4 AND from_id = $3 AND NOT deleted
+					RETURNING `+msgSelectCols, m.PeerID, PeerTypeUser, ownerID, m.RandomID, newText, now)
+			}
+		} else {
+			rows, err = tx.Query(ctx, `
+				UPDATE messages SET message = $5, edit_date = $6
+				WHERE owner_id = $1 AND peer_type = $2 AND peer_id = $3 AND from_id = $3 AND date = $4 AND NOT deleted
+				RETURNING `+msgSelectCols, m.PeerID, PeerTypeUser, ownerID, m.Date, newText, now)
+		}
+		if err == nil {
+			for rows.Next() {
+				if pm, serr := scanMessage(rows); serr == nil {
+					peerEdits = append(peerEdits, DeliveryResult{OwnerID: pm.OwnerID, Msg: pm})
+				}
+			}
+			rows.Close()
+		}
+	} else if m.PeerType == PeerTypeChat && m.FromID == ownerID {
+		var rows pgx.Rows
+		if m.RandomID != 0 {
+			if len(entitiesJSON) > 0 {
+				rows, err = tx.Query(ctx, `
+					UPDATE messages SET message = $5, entities_json = $6, edit_date = $7
+					WHERE owner_id <> $1 AND peer_type = $2 AND peer_id = $3 AND random_id = $4 AND from_id = $1 AND NOT deleted
+					RETURNING `+msgSelectCols, ownerID, PeerTypeChat, m.PeerID, m.RandomID, newText, entitiesJSON, now)
+			} else {
+				rows, err = tx.Query(ctx, `
+					UPDATE messages SET message = $5, edit_date = $6
+					WHERE owner_id <> $1 AND peer_type = $2 AND peer_id = $3 AND random_id = $4 AND from_id = $1 AND NOT deleted
+					RETURNING `+msgSelectCols, ownerID, PeerTypeChat, m.PeerID, m.RandomID, newText, now)
+			}
+		} else {
+			rows, err = tx.Query(ctx, `
+				UPDATE messages SET message = $5, edit_date = $6
+				WHERE owner_id <> $1 AND peer_type = $2 AND peer_id = $3 AND from_id = $1 AND date = $4 AND NOT deleted
+				RETURNING `+msgSelectCols, ownerID, PeerTypeChat, m.PeerID, m.Date, newText, now)
+		}
+		if err == nil {
+			for rows.Next() {
+				if pm, serr := scanMessage(rows); serr == nil {
+					peerEdits = append(peerEdits, DeliveryResult{OwnerID: pm.OwnerID, Msg: pm})
+				}
+			}
+			rows.Close()
+		}
+	}
+
+	for i := range peerEdits {
+		var pPTS int32
+		if err := tx.QueryRow(ctx, `UPDATE users SET pts = pts + 1 WHERE id = $1 RETURNING pts`, peerEdits[i].OwnerID).Scan(&pPTS); err != nil {
+			return MessageRow{}, 0, nil, err
+		}
+		peerEdits[i].PTS = pPTS
+		if buildUpdate != nil {
+			if updBytes, uerr := buildUpdate(peerEdits[i].OwnerID, peerEdits[i].Msg, pPTS); uerr == nil && len(updBytes) > 0 {
+				if _, err := tx.Exec(ctx, `INSERT INTO pts_updates (user_id, pts, update_tl, date) VALUES ($1, $2, $3, $4)`, peerEdits[i].OwnerID, pPTS, updBytes, now); err != nil {
+					return MessageRow{}, 0, nil, err
+				}
+			}
+		}
+	}
+
 	if err := tx.Commit(ctx); err != nil {
-		return MessageRow{}, 0, err
+		return MessageRow{}, 0, nil, err
 	}
-	return m, pts, nil
+	return m, pts, peerEdits, nil
 }
 
+// DeleteMessages deletes messages from ownerID's mailbox only.
 func (s *Store) DeleteMessages(ctx context.Context, ownerID int64, msgIDs []int32) (int32, error) {
+	pts, _, err := s.DeleteMessagesWithRevoke(ctx, ownerID, msgIDs, false)
+	return pts, err
+}
+
+// DeleteMessagesWithRevoke deletes msgIDs for ownerID and, when revoke is true, deletes
+// counterpart copies in 1:1 peers or basic chat participants' mailboxes atomically.
+func (s *Store) DeleteMessagesWithRevoke(ctx context.Context, ownerID int64, msgIDs []int32, revoke bool) (int32, []DeletedPeerBatch, error) {
 	if len(msgIDs) == 0 {
-		return 0, nil
+		return 0, nil, nil
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	defer tx.Rollback(ctx)
+
+	rows, err := tx.Query(ctx, `
+		SELECT `+msgSelectCols+` FROM messages
+		WHERE owner_id = $1 AND msg_id = ANY($2) AND NOT deleted
+	`, ownerID, msgIDs)
+	if err != nil {
+		return 0, nil, err
+	}
+	var targets []MessageRow
+	for rows.Next() {
+		m, serr := scanMessage(rows)
+		if serr == nil {
+			targets = append(targets, m)
+		}
+	}
+	rows.Close()
+
 	_, err = tx.Exec(ctx, `UPDATE messages SET deleted = TRUE WHERE owner_id = $1 AND msg_id = ANY($2)`, ownerID, msgIDs)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	var pts int32
-	err = tx.QueryRow(ctx, `UPDATE users SET pts = pts + 1 WHERE id = $1 RETURNING pts`, ownerID).Scan(&pts)
+
+	affectedDialogs := make(map[peerKey]bool)
+	var ownerDeletedIDs []int32
+	for _, m := range targets {
+		ownerDeletedIDs = append(ownerDeletedIDs, m.MsgID)
+		affectedDialogs[peerKey{OwnerID: ownerID, PeerType: m.PeerType, PeerID: m.PeerID}] = true
+	}
+	for k := range affectedDialogs {
+		if err := recomputeDialogTopMsgTx(ctx, tx, k.OwnerID, k.PeerType, k.PeerID); err != nil {
+			return 0, nil, err
+		}
+	}
+	ownerPTS, err := recordPTSDeleteUpdateTx(ctx, tx, ownerID, ownerDeletedIDs)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	return pts, tx.Commit(ctx)
+
+	var peerBatches []DeletedPeerBatch
+	if revoke && len(targets) > 0 {
+		peerMsgs := make(map[int64][]int32)
+		peerSeen := make(map[[2]int64]bool)
+		peerDialogs := make(map[peerKey]bool)
+
+		addPeerMatch := func(r pgx.Rows) {
+			defer r.Close()
+			for r.Next() {
+				var pOID int64
+				var pMID int32
+				var pPT int16
+				var pPID int64
+				if serr := r.Scan(&pOID, &pMID, &pPT, &pPID); serr == nil {
+					key := [2]int64{pOID, int64(pMID)}
+					if !peerSeen[key] {
+						peerSeen[key] = true
+						peerMsgs[pOID] = append(peerMsgs[pOID], pMID)
+						peerDialogs[peerKey{OwnerID: pOID, PeerType: pPT, PeerID: pPID}] = true
+					}
+				}
+			}
+		}
+
+		for _, m := range targets {
+			if m.PeerType == PeerTypeUser && m.PeerID != ownerID {
+				var mr pgx.Rows
+				if m.RandomID != 0 {
+					mr, err = tx.Query(ctx, `
+						UPDATE messages SET deleted = TRUE
+						WHERE owner_id = $1 AND peer_type = $2 AND peer_id = $3 AND random_id = $4 AND from_id = $5 AND NOT deleted
+						RETURNING owner_id, msg_id, peer_type, peer_id
+					`, m.PeerID, PeerTypeUser, ownerID, m.RandomID, m.FromID)
+				} else {
+					mr, err = tx.Query(ctx, `
+						UPDATE messages SET deleted = TRUE
+						WHERE owner_id = $1 AND peer_type = $2 AND peer_id = $3 AND from_id = $4 AND date = $5 AND message = $6 AND NOT deleted
+						RETURNING owner_id, msg_id, peer_type, peer_id
+					`, m.PeerID, PeerTypeUser, ownerID, m.FromID, m.Date, m.Message)
+				}
+				if err == nil {
+					addPeerMatch(mr)
+				}
+			} else if m.PeerType == PeerTypeChat {
+				var mr pgx.Rows
+				if m.RandomID != 0 {
+					mr, err = tx.Query(ctx, `
+						UPDATE messages SET deleted = TRUE
+						WHERE owner_id <> $1 AND peer_type = $2 AND peer_id = $3 AND random_id = $4 AND from_id = $5 AND NOT deleted
+						RETURNING owner_id, msg_id, peer_type, peer_id
+					`, ownerID, PeerTypeChat, m.PeerID, m.RandomID, m.FromID)
+				} else {
+					mr, err = tx.Query(ctx, `
+						UPDATE messages SET deleted = TRUE
+						WHERE owner_id <> $1 AND peer_type = $2 AND peer_id = $3 AND from_id = $4 AND date = $5 AND message = $6 AND NOT deleted
+						RETURNING owner_id, msg_id, peer_type, peer_id
+					`, ownerID, PeerTypeChat, m.PeerID, m.FromID, m.Date, m.Message)
+				}
+				if err == nil {
+					addPeerMatch(mr)
+				}
+			}
+		}
+
+		for dk := range peerDialogs {
+			if err := recomputeDialogTopMsgTx(ctx, tx, dk.OwnerID, dk.PeerType, dk.PeerID); err != nil {
+				return 0, nil, err
+			}
+		}
+		for pOID, mids := range peerMsgs {
+			sort.Slice(mids, func(i, j int) bool { return mids[i] < mids[j] })
+			pPTS, err := recordPTSDeleteUpdateTx(ctx, tx, pOID, mids)
+			if err != nil {
+				return 0, nil, err
+			}
+			peerBatches = append(peerBatches, DeletedPeerBatch{
+				OwnerID: pOID,
+				MsgIDs:  mids,
+				PTS:     pPTS,
+			})
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return 0, nil, err
+	}
+	return ownerPTS, peerBatches, nil
 }
 
+// DeleteHistory deletes conversation history from ownerID's mailbox only.
 func (s *Store) DeleteHistory(ctx context.Context, ownerID int64, peerType int16, peerID int64, maxID int32) (int32, error) {
+	pts, _, _, err := s.DeleteHistoryWithRevoke(ctx, ownerID, peerType, peerID, maxID, false, true)
+	return pts, err
+}
+
+// DeleteHistoryWithRevoke deletes conversation history for ownerID and, when revoke is true
+// in a 1:1 DM, deletes matching history in peerID's mailbox as well.
+func (s *Store) DeleteHistoryWithRevoke(ctx context.Context, ownerID int64, peerType int16, peerID int64, maxID int32, revoke, justClear bool) (int32, []int32, *DeletedPeerBatch, error) {
 	if maxID <= 0 {
 		maxID = 2147483647
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return 0, err
+		return 0, nil, nil, err
 	}
 	defer tx.Rollback(ctx)
-	_, err = tx.Exec(ctx, `
+
+	var maxDeletedDate *time.Time
+	rows, err := tx.Query(ctx, `
 		UPDATE messages SET deleted = TRUE
-		WHERE owner_id = $1 AND peer_type = $2 AND peer_id = $3 AND msg_id <= $4
+		WHERE owner_id = $1 AND peer_type = $2 AND peer_id = $3 AND msg_id <= $4 AND NOT deleted
+		RETURNING msg_id, date
 	`, ownerID, peerType, peerID, maxID)
 	if err != nil {
-		return 0, err
+		return 0, nil, nil, err
 	}
-	_, err = tx.Exec(ctx, `
-		UPDATE dialogs SET unread_count = 0 WHERE user_id = $1 AND peer_type = $2 AND peer_id = $3
-	`, ownerID, peerType, peerID)
+	var deletedIDs []int32
+	for rows.Next() {
+		var id int32
+		var dt time.Time
+		if serr := rows.Scan(&id, &dt); serr == nil {
+			deletedIDs = append(deletedIDs, id)
+			if maxDeletedDate == nil || dt.After(*maxDeletedDate) {
+				cp := dt
+				maxDeletedDate = &cp
+			}
+		}
+	}
+	rows.Close()
+
+	if !justClear && maxID >= 2147483647 {
+		_, err = tx.Exec(ctx, `DELETE FROM dialogs WHERE user_id = $1 AND peer_type = $2 AND peer_id = $3`, ownerID, peerType, peerID)
+	} else {
+		_, err = tx.Exec(ctx, `
+			UPDATE dialogs SET
+				unread_count = 0,
+				top_message_id = COALESCE((
+					SELECT MAX(msg_id) FROM messages
+					WHERE owner_id = $1 AND peer_type = $2 AND peer_id = $3 AND NOT deleted
+				), 0),
+				updated_at = NOW()
+			WHERE user_id = $1 AND peer_type = $2 AND peer_id = $3
+		`, ownerID, peerType, peerID)
+	}
 	if err != nil {
-		return 0, err
+		return 0, nil, nil, err
 	}
-	var pts int32
-	err = tx.QueryRow(ctx, `UPDATE users SET pts = pts + 1 WHERE id = $1 RETURNING pts`, ownerID).Scan(&pts)
+
+	pts, err := recordPTSDeleteUpdateTx(ctx, tx, ownerID, deletedIDs)
 	if err != nil {
-		return 0, err
+		return 0, nil, nil, err
 	}
-	return pts, tx.Commit(ctx)
+
+	var peerBatch *DeletedPeerBatch
+	if revoke && peerType == PeerTypeUser && peerID != ownerID {
+		var pRows pgx.Rows
+		if maxID >= 2147483647 || maxDeletedDate == nil {
+			pRows, err = tx.Query(ctx, `
+				UPDATE messages SET deleted = TRUE
+				WHERE owner_id = $1 AND peer_type = $2 AND peer_id = $3 AND NOT deleted
+				RETURNING msg_id
+			`, peerID, PeerTypeUser, ownerID)
+		} else {
+			pRows, err = tx.Query(ctx, `
+				UPDATE messages SET deleted = TRUE
+				WHERE owner_id = $1 AND peer_type = $2 AND peer_id = $3 AND date <= $4 AND NOT deleted
+				RETURNING msg_id
+			`, peerID, PeerTypeUser, ownerID, *maxDeletedDate)
+		}
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		var peerDeletedIDs []int32
+		for pRows.Next() {
+			var pid int32
+			if serr := pRows.Scan(&pid); serr == nil {
+				peerDeletedIDs = append(peerDeletedIDs, pid)
+			}
+		}
+		pRows.Close()
+		if len(peerDeletedIDs) > 0 {
+			if err := recomputeDialogTopMsgTx(ctx, tx, peerID, PeerTypeUser, ownerID); err != nil {
+				return 0, nil, nil, err
+			}
+			pPTS, err := recordPTSDeleteUpdateTx(ctx, tx, peerID, peerDeletedIDs)
+			if err != nil {
+				return 0, nil, nil, err
+			}
+			peerBatch = &DeletedPeerBatch{
+				OwnerID: peerID,
+				MsgIDs:  peerDeletedIDs,
+				PTS:     pPTS,
+			}
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return 0, nil, nil, err
+	}
+	return pts, deletedIDs, peerBatch, nil
+}
+
+// FindCounterpartMsgID resolves the matching msg_id in targetOwnerID's mailbox for
+// a 1:1 or basic chat message identified by (ownerID, peerType, peerID, msgID).
+func (s *Store) FindCounterpartMsgID(ctx context.Context, ownerID int64, peerType int16, peerID int64, msgID int32, targetOwnerID int64) int32 {
+	if targetOwnerID == ownerID {
+		return msgID
+	}
+	if peerType == PeerTypeChannel {
+		return msgID
+	}
+	var randomID, fromID int64
+	var msgDate time.Time
+	err := s.pool.QueryRow(ctx, `
+		SELECT random_id, from_id, date FROM messages
+		WHERE owner_id = $1 AND peer_type = $2 AND peer_id = $3 AND msg_id = $4 AND NOT deleted
+	`, ownerID, peerType, peerID, msgID).Scan(&randomID, &fromID, &msgDate)
+	if err != nil {
+		return 0
+	}
+	targetPeerID := peerID
+	if peerType == PeerTypeUser {
+		targetPeerID = ownerID
+	}
+	var targetMsgID int32
+	if randomID != 0 {
+		err = s.pool.QueryRow(ctx, `
+			SELECT msg_id FROM messages
+			WHERE owner_id = $1 AND peer_type = $2 AND peer_id = $3 AND random_id = $4 AND from_id = $5 AND NOT deleted
+			LIMIT 1
+		`, targetOwnerID, peerType, targetPeerID, randomID, fromID).Scan(&targetMsgID)
+	} else {
+		err = s.pool.QueryRow(ctx, `
+			SELECT msg_id FROM messages
+			WHERE owner_id = $1 AND peer_type = $2 AND peer_id = $3 AND from_id = $4 AND date = $5 AND NOT deleted
+			LIMIT 1
+		`, targetOwnerID, peerType, targetPeerID, fromID, msgDate).Scan(&targetMsgID)
+	}
+	if err != nil {
+		return 0
+	}
+	return targetMsgID
 }
 
 func (s *Store) MarkHistoryRead(ctx context.Context, ownerID int64, peerType int16, peerID int64, maxID int32) (pts int32, err error) {

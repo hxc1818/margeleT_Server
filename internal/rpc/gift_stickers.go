@@ -41,7 +41,7 @@ func starGiftEmojiAlt(giftID int64) string {
 // starGiftStickerBytes returns embedded 512x512 RGBA 3D WebP bytes for a Star Gift
 // or built-in 3D sticker document ID (9005001..9005020, wrapping for higher IDs).
 func starGiftStickerBytes(docID int64) []byte {
-	if docID < 9000000 {
+	if docID < 9000000 || docID >= 800_000_000_000 {
 		return nil
 	}
 	giftID := docID - 9000000

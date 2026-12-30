@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/hxc1818/margeleT_Server/pkg/tl"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -237,8 +238,9 @@ func (s *Store) JoinChannel(ctx context.Context, channelID, userID, inviterID in
 		return err
 	}
 	_, err = tx.Exec(ctx, `
-		INSERT INTO dialogs (user_id, peer_type, peer_id, updated_at)
-		VALUES ($1, $2, $3, NOW()) ON CONFLICT DO NOTHING
+		INSERT INTO dialogs (user_id, peer_type, peer_id, top_message_id, updated_at)
+		VALUES ($1, $2, $3, COALESCE((SELECT MAX(msg_id) FROM channel_messages WHERE channel_id = $3 AND NOT deleted), 0), NOW())
+		ON CONFLICT DO NOTHING
 	`, userID, PeerTypeChannel, channelID)
 	if err != nil {
 		return err
@@ -488,21 +490,207 @@ func (s *Store) GetChannelMessagesByIDs(ctx context.Context, channelID int64, ms
 }
 
 func (s *Store) DeleteChannelMessages(ctx context.Context, channelID int64, msgIDs []int32) (int32, error) {
+	pts, _, _, err := s.DeleteChannelMessagesWithMembers(ctx, channelID, msgIDs)
+	return pts, err
+}
+
+func (s *Store) DeleteChannelMessagesWithMembers(ctx context.Context, channelID int64, msgIDs []int32) (int32, []int32, []int64, error) {
+	if len(msgIDs) == 0 {
+		return 0, nil, nil, nil
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return 0, err
+		return 0, nil, nil, err
 	}
 	defer tx.Rollback(ctx)
-	_, err = tx.Exec(ctx, `UPDATE channel_messages SET deleted = TRUE WHERE channel_id = $1 AND msg_id = ANY($2)`, channelID, msgIDs)
+	rows, err := tx.Query(ctx, `
+		UPDATE channel_messages SET deleted = TRUE
+		WHERE channel_id = $1 AND msg_id = ANY($2) AND NOT deleted
+		RETURNING msg_id
+	`, channelID, msgIDs)
 	if err != nil {
-		return 0, err
+		return 0, nil, nil, err
 	}
+	var deletedIDs []int32
+	for rows.Next() {
+		var id int32
+		if serr := rows.Scan(&id); serr == nil {
+			deletedIDs = append(deletedIDs, id)
+		}
+	}
+	rows.Close()
+
 	var pts int32
 	err = tx.QueryRow(ctx, `UPDATE channels SET pts = pts + 1 WHERE id = $1 RETURNING pts`, channelID).Scan(&pts)
 	if err != nil {
-		return 0, err
+		return 0, nil, nil, err
 	}
-	return pts, tx.Commit(ctx)
+	if len(deletedIDs) == 0 {
+		deletedIDs = msgIDs
+	}
+	if updTL, merr := tl.Marshal(&tl.UpdateDeleteChannelMessages{
+		ChannelId: channelID,
+		Messages:  deletedIDs,
+		Pts:       pts,
+		PtsCount:  1,
+	}); merr == nil && len(updTL) > 0 {
+		_, err = tx.Exec(ctx, `INSERT INTO channel_pts_updates (channel_id, pts, update_tl, date) VALUES ($1, $2, $3, NOW())`, channelID, pts, updTL)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+	}
+	_, err = tx.Exec(ctx, `
+		UPDATE dialogs SET
+			top_message_id = COALESCE((SELECT MAX(msg_id) FROM channel_messages WHERE channel_id = $1 AND NOT deleted), 0),
+			updated_at = NOW()
+		WHERE peer_type = $2 AND peer_id = $1
+	`, channelID, PeerTypeChannel)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	mRows, err := tx.Query(ctx, `SELECT user_id FROM channel_participants WHERE channel_id = $1`, channelID)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	var memberIDs []int64
+	for mRows.Next() {
+		var mid int64
+		if serr := mRows.Scan(&mid); serr == nil {
+			memberIDs = append(memberIDs, mid)
+		}
+	}
+	mRows.Close()
+	if err := tx.Commit(ctx); err != nil {
+		return 0, nil, nil, err
+	}
+	return pts, deletedIDs, memberIDs, nil
+}
+
+func (s *Store) DeleteChannelHistoryWithMembers(ctx context.Context, channelID int64, maxID int32) ([]int32, int32, []int64, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	defer tx.Rollback(ctx)
+	rows, err := tx.Query(ctx, `
+		UPDATE channel_messages SET deleted = TRUE
+		WHERE channel_id = $1 AND deleted = FALSE AND ($2 <= 0 OR msg_id <= $2)
+		RETURNING msg_id
+	`, channelID, maxID)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	var deletedIDs []int32
+	for rows.Next() {
+		var id int32
+		if serr := rows.Scan(&id); serr == nil {
+			deletedIDs = append(deletedIDs, id)
+		}
+	}
+	rows.Close()
+	var pts int32
+	err = tx.QueryRow(ctx, `UPDATE channels SET pts = pts + 1 WHERE id = $1 RETURNING pts`, channelID).Scan(&pts)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	if len(deletedIDs) > 0 {
+		if updTL, merr := tl.Marshal(&tl.UpdateDeleteChannelMessages{
+			ChannelId: channelID,
+			Messages:  deletedIDs,
+			Pts:       pts,
+			PtsCount:  1,
+		}); merr == nil && len(updTL) > 0 {
+			if _, err := tx.Exec(ctx, `INSERT INTO channel_pts_updates (channel_id, pts, update_tl, date) VALUES ($1, $2, $3, NOW())`, channelID, pts, updTL); err != nil {
+				return nil, 0, nil, err
+			}
+		}
+	}
+	_, _ = tx.Exec(ctx, `
+		UPDATE dialogs SET
+			top_message_id = COALESCE((SELECT MAX(msg_id) FROM channel_messages WHERE channel_id = $1 AND NOT deleted), 0),
+			updated_at = NOW()
+		WHERE peer_type = $2 AND peer_id = $1
+	`, channelID, PeerTypeChannel)
+	mRows, err := tx.Query(ctx, `SELECT user_id FROM channel_participants WHERE channel_id = $1`, channelID)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	var memberIDs []int64
+	for mRows.Next() {
+		var mid int64
+		if serr := mRows.Scan(&mid); serr == nil {
+			memberIDs = append(memberIDs, mid)
+		}
+	}
+	mRows.Close()
+	if err := tx.Commit(ctx); err != nil {
+		return nil, 0, nil, err
+	}
+	return deletedIDs, pts, memberIDs, nil
+}
+
+func (s *Store) EditChannelMessage(
+	ctx context.Context,
+	channelID int64,
+	msgID int32,
+	newText string,
+	entitiesJSON []byte,
+	buildUpdate func(msg ChannelMessageRow, pts int32) ([]byte, error),
+) (ChannelMessageRow, int32, []int64, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return ChannelMessageRow{}, 0, nil, err
+	}
+	defer tx.Rollback(ctx)
+	now := time.Now().UTC()
+	var m ChannelMessageRow
+	var row pgx.Row
+	if len(entitiesJSON) > 0 {
+		row = tx.QueryRow(ctx, `
+			UPDATE channel_messages SET message = $3, entities_json = $4, edit_date = $5
+			WHERE channel_id = $1 AND msg_id = $2 AND NOT deleted
+			RETURNING channel_id, msg_id, from_id, message, media_type, media_json, entities_json,
+			          reply_to_msg_id, topic_id, views, forwards, date, edit_date, deleted, pinned
+		`, channelID, msgID, newText, entitiesJSON, now)
+	} else {
+		row = tx.QueryRow(ctx, `
+			UPDATE channel_messages SET message = $3, edit_date = $4
+			WHERE channel_id = $1 AND msg_id = $2 AND NOT deleted
+			RETURNING channel_id, msg_id, from_id, message, media_type, media_json, entities_json,
+			          reply_to_msg_id, topic_id, views, forwards, date, edit_date, deleted, pinned
+		`, channelID, msgID, newText, now)
+	}
+	if err := row.Scan(&m.ChannelID, &m.MsgID, &m.FromID, &m.Message, &m.MediaType, &m.MediaJSON, &m.EntitiesJSON,
+		&m.ReplyToMsgID, &m.TopicID, &m.Views, &m.Forwards, &m.Date, &m.EditDate, &m.Deleted, &m.Pinned); err != nil {
+		return ChannelMessageRow{}, 0, nil, err
+	}
+	var pts int32
+	if err := tx.QueryRow(ctx, `UPDATE channels SET pts = pts + 1 WHERE id = $1 RETURNING pts`, channelID).Scan(&pts); err != nil {
+		return ChannelMessageRow{}, 0, nil, err
+	}
+	if buildUpdate != nil {
+		if updTL, merr := buildUpdate(m, pts); merr == nil && len(updTL) > 0 {
+			if _, err := tx.Exec(ctx, `INSERT INTO channel_pts_updates (channel_id, pts, update_tl, date) VALUES ($1, $2, $3, $4)`, channelID, pts, updTL, now); err != nil {
+				return ChannelMessageRow{}, 0, nil, err
+			}
+		}
+	}
+	mRows, err := tx.Query(ctx, `SELECT user_id FROM channel_participants WHERE channel_id = $1`, channelID)
+	if err != nil {
+		return ChannelMessageRow{}, 0, nil, err
+	}
+	var memberIDs []int64
+	for mRows.Next() {
+		var mid int64
+		if serr := mRows.Scan(&mid); serr == nil {
+			memberIDs = append(memberIDs, mid)
+		}
+	}
+	mRows.Close()
+	if err := tx.Commit(ctx); err != nil {
+		return ChannelMessageRow{}, 0, nil, err
+	}
+	return m, pts, memberIDs, nil
 }
 
 func (s *Store) GetChannelPTSDifference(ctx context.Context, channelID int64, fromPTS int32, limit int) ([][]byte, int32, error) {

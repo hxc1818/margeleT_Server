@@ -135,7 +135,7 @@ func (r *Router) updatesGetDifference(ctx context.Context, sc *session.SessionCo
 		}
 		cRows, _ := r.store.GetChatsByIDs(ctx, cIDs)
 		for _, cr := range cRows {
-			chats = append(chats, r.chatToTL(cr, 0))
+			chats = append(chats, r.chatToTL(cr, 0, uid))
 		}
 	}
 

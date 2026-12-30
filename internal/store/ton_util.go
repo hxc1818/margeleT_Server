@@ -148,6 +148,14 @@ func (br *tonBitReader) remaining() int {
 	return br.bitLen - br.bitPos
 }
 
+func (br *tonBitReader) skipBits(n int) bool {
+	if n < 0 || br.remaining() < n {
+		return false
+	}
+	br.bitPos += n
+	return true
+}
+
 func (br *tonBitReader) readBits(n int) (uint64, bool) {
 	if n < 0 || n > 64 || br.remaining() < n {
 		return 0, false
@@ -178,31 +186,31 @@ func (br *tonBitReader) readBytes(n int) ([]byte, bool) {
 	return out, true
 }
 
-// ParseTONTransferBOC inspects a serialized TON Bag of Cells (magic 0xb5ee9c72)
-// and extracts the first internal transfer message destination address and nanogram amount.
-func ParseTONTransferBOC(boc []byte) (destUQ string, amountNano int64, msgHashHex string, ok bool) {
-	if len(boc) < 10 {
-		return "", 0, "", false
-	}
-	sum := sha256.Sum256(boc)
-	msgHashHex = hex.EncodeToString(sum[:])
+type parsedBOCCell struct {
+	d1       byte
+	d2       byte
+	data     []byte
+	bitLen   int
+	refs     []int
+	isExotic bool
+}
 
-	magic := binary.BigEndian.Uint32(boc[:4])
-	if magic != 0xb5ee9c72 {
-		return "", 0, msgHashHex, false
+func parseBOCCells(boc []byte) ([]parsedBOCCell, []int, bool) {
+	if len(boc) < 10 || binary.BigEndian.Uint32(boc[:4]) != 0xb5ee9c72 {
+		return nil, nil, false
 	}
 	flags := boc[4]
 	hasIdx := (flags & 0x80) != 0
 	hasCrc32c := (flags & 0x40) != 0
 	sizeBytes := int(flags & 0x07)
 	if sizeBytes == 0 || sizeBytes > 4 || len(boc) < 5+1+sizeBytes*3 {
-		return "", 0, msgHashHex, false
+		return nil, nil, false
 	}
 	pos := 5
 	offBytes := int(boc[pos])
 	pos++
 	if offBytes == 0 || offBytes > 8 || pos+sizeBytes*3+offBytes > len(boc) {
-		return "", 0, msgHashHex, false
+		return nil, nil, false
 	}
 	cellsCount := int(readUintVar(boc[pos:], sizeBytes))
 	pos += sizeBytes
@@ -211,12 +219,19 @@ func ParseTONTransferBOC(boc []byte) (destUQ string, amountNano int64, msgHashHe
 	pos += sizeBytes // absent
 	totCellsSize := int(readUintVar(boc[pos:], offBytes))
 	pos += offBytes
-	pos += rootsCount * sizeBytes
+	if pos+rootsCount*sizeBytes > len(boc) {
+		return nil, nil, false
+	}
+	roots := make([]int, rootsCount)
+	for i := 0; i < rootsCount; i++ {
+		roots[i] = int(readUintVar(boc[pos:], sizeBytes))
+		pos += sizeBytes
+	}
 	if hasIdx {
 		pos += cellsCount * offBytes
 	}
 	if pos >= len(boc) {
-		return "", 0, msgHashHex, false
+		return nil, nil, false
 	}
 	endCells := pos + totCellsSize
 	if hasCrc32c && len(boc) >= 4 {
@@ -228,16 +243,11 @@ func ParseTONTransferBOC(boc []byte) (destUQ string, amountNano int64, msgHashHe
 		endCells = len(boc)
 	}
 
-	type parsedCell struct {
-		data   []byte
-		bitLen int
-	}
-	var cells []parsedCell
-
 	cellLimit := cellsCount
 	if cellLimit > 1024 {
 		cellLimit = 1024
 	}
+	cells := make([]parsedBOCCell, 0, cellLimit)
 	for i := 0; i < cellLimit && pos+2 <= endCells; i++ {
 		d1 := boc[pos]
 		d2 := boc[pos+1]
@@ -263,10 +273,10 @@ func ParseTONTransferBOC(boc []byte) (destUQ string, amountNano int64, msgHashHe
 		if pos+refsCount*sizeBytes > endCells {
 			break
 		}
-		pos += refsCount * sizeBytes
-
-		if isExotic || len(cellData) < 35 {
-			continue
+		refs := make([]int, refsCount)
+		for r := 0; r < refsCount; r++ {
+			refs[r] = int(readUintVar(boc[pos:], sizeBytes))
+			pos += sizeBytes
 		}
 		bitLen := len(cellData) * 8
 		if (d2&1) != 0 && len(cellData) > 0 {
@@ -274,20 +284,300 @@ func ParseTONTransferBOC(boc []byte) (destUQ string, amountNano int64, msgHashHe
 				bitLen -= bits.TrailingZeros8(last) + 1
 			}
 		}
-		if bitLen >= 280 {
-			cells = append(cells, parsedCell{data: cellData, bitLen: bitLen})
+		cells = append(cells, parsedBOCCell{
+			d1:       d1,
+			d2:       d2,
+			data:     cellData,
+			bitLen:   bitLen,
+			refs:     refs,
+			isExotic: isExotic,
+		})
+	}
+	return cells, roots, len(cells) > 0
+}
+
+func computeCellReprHashes(cells []parsedBOCCell) ([][32]byte, []uint16) {
+	hashes := make([][32]byte, len(cells))
+	depths := make([]uint16, len(cells))
+	for i := len(cells) - 1; i >= 0; i-- {
+		c := cells[i]
+		var maxD uint16
+		valid := true
+		for _, r := range c.refs {
+			if r < 0 || r >= len(cells) {
+				valid = false
+				continue
+			}
+			if r > i && depths[r]+1 > maxD {
+				maxD = depths[r] + 1
+			}
+		}
+		depths[i] = maxD
+		var buf []byte
+		buf = append(buf, c.d1&0x0f, c.d2)
+		buf = append(buf, c.data...)
+		if valid {
+			for _, r := range c.refs {
+				var db [2]byte
+				binary.BigEndian.PutUint16(db[:], depths[r])
+				buf = append(buf, db[:]...)
+			}
+			for _, r := range c.refs {
+				buf = append(buf, hashes[r][:]...)
+			}
+		}
+		hashes[i] = sha256.Sum256(buf)
+	}
+	return hashes, depths
+}
+
+// ComputeTONMessageBodyHashB64 returns the base64 SHA-256 representation hash of the
+// body cell inside a serialized TON Msg<Cell> BOC (matching gram-wallet message_body_hash).
+func ComputeTONMessageBodyHashB64(boc []byte) (string, bool) {
+	if len(boc) == 0 {
+		return "", false
+	}
+	fallback := func() (string, bool) {
+		sum := sha256.Sum256(boc)
+		return base64.StdEncoding.EncodeToString(sum[:]), false
+	}
+	cells, roots, ok := parseBOCCells(boc)
+	if !ok || len(roots) == 0 {
+		return fallback()
+	}
+	rootIdx := roots[0]
+	if rootIdx < 0 || rootIdx >= len(cells) {
+		return fallback()
+	}
+	hashes, depths := computeCellReprHashes(cells)
+	root := cells[rootIdx]
+	br := &tonBitReader{data: root.data, bitLen: root.bitLen}
+	refIdx := 0
+
+	skipVarUint16 := func() bool {
+		k, ok := br.readBits(4)
+		if !ok {
+			return false
+		}
+		if k > 0 {
+			if _, ok := br.readBytes(int(k)); !ok {
+				return false
+			}
+		}
+		return true
+	}
+
+	tag, ok := br.readBits(1)
+	if !ok {
+		return fallback()
+	}
+	if tag == 0 {
+		// int_msg_info$0
+		if _, ok := br.readBits(3); !ok {
+			return fallback()
+		}
+		for addrIdx := 0; addrIdx < 2; addrIdx++ {
+			atag, ok := br.readBits(2)
+			if !ok {
+				return fallback()
+			}
+			switch atag {
+			case 0:
+			case 2:
+				anycast, ok := br.readBits(1)
+				if !ok || anycast != 0 {
+					return fallback()
+				}
+				if !br.skipBits(8 + 256) {
+					return fallback()
+				}
+			default:
+				return fallback()
+			}
+		}
+		if !skipVarUint16() { // value grams
+			return fallback()
+		}
+		ec, ok := br.readBits(1) // extra_currencies Maybe ^dict
+		if !ok {
+			return fallback()
+		}
+		if ec == 1 {
+			refIdx++
+		}
+		if !skipVarUint16() || !skipVarUint16() { // ihr_fee, fwd_fee
+			return fallback()
+		}
+		if _, ok := br.readBits(64 + 32); !ok { // created_lt, created_at
+			return fallback()
+		}
+	} else {
+		tag2, ok := br.readBits(1)
+		if !ok || tag2 != 0 { // require ext_in_msg_info$10
+			return fallback()
+		}
+		srcTag, ok := br.readBits(2)
+		if !ok {
+			return fallback()
+		}
+		if srcTag == 1 { // addr_extern$01 len:(## 9) addr:(bits len)
+			extLen, ok := br.readBits(9)
+			if !ok {
+				return fallback()
+			}
+			if !br.skipBits(int(extLen)) {
+				return fallback()
+			}
+		} else if srcTag != 0 {
+			return fallback()
+		}
+		destTag, ok := br.readBits(2)
+		if !ok || destTag != 2 {
+			return fallback()
+		}
+		anycast, ok := br.readBits(1)
+		if !ok || anycast != 0 {
+			return fallback()
+		}
+		if !br.skipBits(8 + 256) {
+			return fallback()
+		}
+		if !skipVarUint16() { // import_fee
+			return fallback()
 		}
 	}
 
-	// Pass 1: exact start=0 with addr_none$00 src (canonical wallet internal_message_relaxed).
+	// init:(Maybe (Either StateInit ^StateInit))
+	hasInit, ok := br.readBits(1)
+	if !ok {
+		return fallback()
+	}
+	if hasInit == 1 {
+		initRef, ok := br.readBits(1)
+		if !ok {
+			return fallback()
+		}
+		if initRef == 1 {
+			refIdx++
+		} else {
+			return fallback()
+		}
+	}
+
+	// body:(Either X ^X)
+	bodyRef, ok := br.readBits(1)
+	if !ok {
+		return fallback()
+	}
+	if bodyRef == 1 {
+		if refIdx >= len(root.refs) {
+			return fallback()
+		}
+		target := root.refs[refIdx]
+		if target < 0 || target >= len(hashes) {
+			return fallback()
+		}
+		return base64.StdEncoding.EncodeToString(hashes[target][:]), true
+	}
+
+	// Inline body: serialize remaining bits + remaining refs as a standalone TonCell representation.
+	remBits := br.remaining()
+	var bitBuf []byte
+	var cur byte
+	var curBits int
+	for i := 0; i < remBits; i++ {
+		bit, _ := br.readBits(1)
+		cur = (cur << 1) | byte(bit&1)
+		curBits++
+		if curBits == 8 {
+			bitBuf = append(bitBuf, cur)
+			cur = 0
+			curBits = 0
+		}
+	}
+	padded := false
+	if curBits > 0 {
+		padded = true
+		cur = (cur << (8 - curBits)) | (1 << (7 - curBits))
+		bitBuf = append(bitBuf, cur)
+	}
+	d2 := byte(len(bitBuf) * 2)
+	if padded {
+		d2--
+	}
+	remRefs := root.refs[minInt(refIdx, len(root.refs)):]
+	d1 := byte(len(remRefs) & 0x07)
+	var buf []byte
+	buf = append(buf, d1, d2)
+	buf = append(buf, bitBuf...)
+	for _, r := range remRefs {
+		if r < 0 || r >= len(depths) {
+			return fallback()
+		}
+		var db [2]byte
+		binary.BigEndian.PutUint16(db[:], depths[r])
+		buf = append(buf, db[:]...)
+	}
+	for _, r := range remRefs {
+		buf = append(buf, hashes[r][:]...)
+	}
+	h := sha256.Sum256(buf)
+	return base64.StdEncoding.EncodeToString(h[:]), true
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// ParseTONTransferBOC inspects a serialized TON Bag of Cells (magic 0xb5ee9c72)
+// and extracts the first internal transfer message destination address and nanogram amount.
+func ParseTONTransferBOC(boc []byte) (destUQ string, amountNano int64, msgHashHex string, ok bool) {
+	if len(boc) < 10 {
+		return "", 0, "", false
+	}
+	sum := sha256.Sum256(boc)
+	msgHashHex = hex.EncodeToString(sum[:])
+
+	rawCells, _, parsedOK := parseBOCCells(boc)
+	if !parsedOK {
+		return "", 0, msgHashHex, false
+	}
+	var cells []parsedBOCCell
+	for _, c := range rawCells {
+		if !c.isExotic && c.bitLen >= 280 {
+			cells = append(cells, c)
+		}
+	}
+
+	const maxHeuristicNano = int64(1_000_000_000_000_000) // 1,000,000 GRAM guard against signature noise
+
+	// Pass 0: exact start=0 strict MessageRelaxed (extra_currencies=0, ihr_fee=0, fwd_fee=0, created_lt/at=0).
 	for _, c := range cells {
-		if dq, amt, found := matchInternalTransferAt(c.data, c.bitLen, 0, false); found {
+		if dq, amt, found := matchInternalTransferAt(c.data, c.bitLen, 0, false, true); found {
+			return dq, amt, msgHashHex, true
+		}
+	}
+	// Pass 0b: sliding offset strict MessageRelaxed.
+	for _, c := range cells {
+		maxStart := c.bitLen - 280
+		for start := 1; start <= maxStart; start++ {
+			if dq, amt, found := matchInternalTransferAt(c.data, c.bitLen, start, false, true); found {
+				return dq, amt, msgHashHex, true
+			}
+		}
+	}
+	// Pass 1: exact start=0 with addr_none$00 src (for truncated/synthetic test BOCs).
+	for _, c := range cells {
+		if dq, amt, found := matchInternalTransferAt(c.data, c.bitLen, 0, false, false); found && amt <= maxHeuristicNano {
 			return dq, amt, msgHashHex, true
 		}
 	}
 	// Pass 1b: exact start=0 allowing addr_std$10 src.
 	for _, c := range cells {
-		if dq, amt, found := matchInternalTransferAt(c.data, c.bitLen, 0, true); found {
+		if dq, amt, found := matchInternalTransferAt(c.data, c.bitLen, 0, true, false); found && amt <= maxHeuristicNano {
 			return dq, amt, msgHashHex, true
 		}
 	}
@@ -295,7 +585,7 @@ func ParseTONTransferBOC(boc []byte) (destUQ string, amountNano int64, msgHashHe
 	for _, c := range cells {
 		maxStart := c.bitLen - 280
 		for start := 1; start <= maxStart; start++ {
-			if dq, amt, found := matchInternalTransferAt(c.data, c.bitLen, start, true); found {
+			if dq, amt, found := matchInternalTransferAt(c.data, c.bitLen, start, true, false); found && amt <= maxHeuristicNano {
 				return dq, amt, msgHashHex, true
 			}
 		}
@@ -303,7 +593,7 @@ func ParseTONTransferBOC(boc []byte) (destUQ string, amountNano int64, msgHashHe
 	return "", 0, msgHashHex, false
 }
 
-func matchInternalTransferAt(data []byte, bitLen int, start int, allowSrcStd bool) (destUQ string, amountNano int64, ok bool) {
+func matchInternalTransferAt(data []byte, bitLen int, start int, allowSrcStd bool, strictRelaxed bool) (destUQ string, amountNano int64, ok bool) {
 	if bitLen-start < 280 {
 		return "", 0, false
 	}
@@ -366,6 +656,22 @@ func matchInternalTransferAt(data []byte, bitLen int, start int, allowSrcStd boo
 	amtBits, okAmt := br.readBits(int(gramLen) * 8)
 	if !okAmt || amtBits == 0 || amtBits > 0x7fffffffffffffff {
 		return "", 0, false
+	}
+	if strictRelaxed {
+		// extra_currencies:(Maybe ^dict)=0 (1 bit), ihr_fee=0 (4 bits), fwd_fee=0 (4 bits)
+		ec, okEC := br.readBits(1)
+		ihr, okIHR := br.readBits(4)
+		fwd, okFWD := br.readBits(4)
+		if !okEC || !okIHR || !okFWD || ec != 0 || ihr != 0 || fwd != 0 {
+			return "", 0, false
+		}
+		if br.remaining() >= 96 {
+			lt, okLT := br.readBits(64)
+			at, okAT := br.readBits(32)
+			if !okLT || !okAT || lt != 0 || at != 0 {
+				return "", 0, false
+			}
+		}
 	}
 	return encodeFriendlyTONAddress(0x51, int8(byte(wcBits)), destHash), int64(amtBits), true
 }

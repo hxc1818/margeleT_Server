@@ -12,6 +12,7 @@ import (
 	"github.com/hxc1818/margeleT_Server/internal/blob"
 	"github.com/hxc1818/margeleT_Server/internal/bus"
 	"github.com/hxc1818/margeleT_Server/internal/config"
+	"github.com/hxc1818/margeleT_Server/internal/stickers"
 	"github.com/hxc1818/margeleT_Server/internal/store"
 	"github.com/hxc1818/margeleT_Server/pkg/calls"
 	"github.com/hxc1818/margeleT_Server/pkg/mtproto/session"
@@ -52,6 +53,8 @@ type Router struct {
 	blob       blob.BlobStore
 	bus        *bus.EventBus
 	ai         *ai.Client
+	bridge     *stickers.Bridge
+	thumbs     *stickerThumbCache
 	reflector  *calls.Reflector
 	stunTurn   *calls.STUNTURNServer
 	sfu        *calls.SFU
@@ -79,6 +82,8 @@ func NewRouter(cfg *config.Config, st *store.Store, bs blob.BlobStore, eb *bus.E
 		blob:       bs,
 		bus:        eb,
 		ai:         ai.NewClientFromEnv(),
+		bridge:     stickers.NewBridgeFromEnv(),
+		thumbs:     newStickerThumbCache(),
 		sfu:        sfu,
 		codeSender: cs,
 		logger:     logger,
@@ -113,6 +118,7 @@ func NewRouter(cfg *config.Config, st *store.Store, bs blob.BlobStore, eb *bus.E
 	r.registerBots()
 	r.registerAicompose()
 	r.registerSmsjobs()
+	r.registerAndroidCompat()
 	return r
 }
 

@@ -91,7 +91,7 @@ func (r *Router) helpGetNearestDc(_ context.Context, _ *session.SessionContext, 
 }
 
 const (
-	appConfigHash int32   = 3
+	appConfigHash int32   = 4
 	GramUSDRate   float64 = 1.40
 )
 

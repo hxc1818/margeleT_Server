@@ -801,8 +801,13 @@ func TestMTProtoEndToEnd(t *testing.T) {
 		t.Fatalf("bob getHistory group: %v", err)
 	}
 	grpHist := grpHistObj.(*tl.MessagesMessages)
-	if len(grpHist.Messages) != 1 || grpHist.Messages[0].(*tl.Message).Message != "Welcome to group!" {
+	if len(grpHist.Messages) != 2 || grpHist.Messages[0].(*tl.Message).Message != "Welcome to group!" {
 		t.Fatalf("unexpected group history: %+v", grpHist.Messages)
+	}
+	if ms, ok := grpHist.Messages[1].(*tl.MessageService); !ok {
+		t.Fatalf("expected MessageActionChatCreate service message at [1], got %T", grpHist.Messages[1])
+	} else if _, ok := ms.Action.(*tl.MessageActionChatCreate); !ok {
+		t.Fatalf("expected MessageActionChatCreate action, got %T", ms.Action)
 	}
 
 	// 8. Stage A: Channels, posting, join, channel difference, stories, stickers, communities
@@ -839,7 +844,20 @@ func TestMTProtoEndToEnd(t *testing.T) {
 		t.Fatalf("getChannelDifference: %v", err)
 	}
 	chDiff := chDiffObj.(*tl.UpdatesChannelDifference)
-	if len(chDiff.NewMessages) != 1 || chDiff.NewMessages[0].(*tl.Message).Message != "Channel Broadcast #1" {
+	var sawChCreate, sawBroadcast bool
+	for _, nm := range chDiff.NewMessages {
+		switch mv := nm.(type) {
+		case *tl.MessageService:
+			if _, ok := mv.Action.(*tl.MessageActionChannelCreate); ok {
+				sawChCreate = true
+			}
+		case *tl.Message:
+			if mv.Message == "Channel Broadcast #1" {
+				sawBroadcast = true
+			}
+		}
+	}
+	if !sawChCreate || !sawBroadcast {
 		t.Fatalf("unexpected channel difference: %+v", chDiff.NewMessages)
 	}
 

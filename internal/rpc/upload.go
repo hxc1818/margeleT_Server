@@ -87,42 +87,23 @@ func (r *Router) uploadGetFile(ctx context.Context, sc *session.SessionContext, 
 	case *tl.InputSecureFileLocation:
 		fileID = loc.Id
 	case *tl.InputStickerSetThumb:
-		return &tl.UploadFile{
-			Type:  &tl.StorageFileWebp{},
-			Mtime: 1700000000,
-			Bytes: starGiftStickerBytes(1),
-		}, nil
+		if thumbSet, ok := in.Location.(*tl.InputStickerSetThumb); ok {
+			return r.uploadGetStickerSetThumb(ctx, thumbSet.Stickerset, in.Offset, in.Limit)
+		}
+		return sliceUploadRange(starGiftStickerBytes(9005009), in.Offset, in.Limit, "image/webp"), nil
 	default:
 		return nil, &session.RPCError{Code: 400, Message: "LOCATION_INVALID"}
 	}
 
 	f, err := r.store.GetFileByID(ctx, fileID)
 	if err != nil || f == nil {
+		if docLoc, ok := in.Location.(*tl.InputDocumentFileLocation); ok {
+			if resp, rErr := r.uploadGetRemoteSticker(ctx, docLoc, in.Offset, in.Limit); rErr == nil && resp != nil {
+				return resp, nil
+			}
+		}
 		if data := starGiftStickerBytes(fileID); len(data) > 0 {
-			off := in.Offset
-			if off < 0 {
-				off = 0
-			}
-			if off >= int64(len(data)) {
-				return &tl.UploadFile{
-					Type:  &tl.StorageFileWebp{},
-					Mtime: 1700000000,
-					Bytes: []byte{},
-				}, nil
-			}
-			limit := in.Limit
-			if limit <= 0 || limit > 1024*1024 {
-				limit = 512 * 1024
-			}
-			end := off + int64(limit)
-			if end > int64(len(data)) {
-				end = int64(len(data))
-			}
-			return &tl.UploadFile{
-				Type:  &tl.StorageFileWebp{},
-				Mtime: 1700000000,
-				Bytes: data[off:end],
-			}, nil
+			return sliceUploadRange(data, in.Offset, in.Limit, "image/webp"), nil
 		}
 		return nil, &session.RPCError{Code: 400, Message: "FILE_REFERENCE_EXPIRED"}
 	}

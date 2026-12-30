@@ -590,7 +590,7 @@ func (r *Router) savedPrivacyRulesToTL(ctx context.Context, viewerID int64, save
 	var chats []tl.ChatClass
 	for id := range cSet {
 		if c, err := r.store.GetChat(ctx, id); err == nil && c != nil {
-			chats = append(chats, r.chatToTL(c, 1))
+			chats = append(chats, r.chatToTL(c, 1, viewerID))
 		} else if ch, err := r.store.GetChannel(ctx, id); err == nil && ch != nil {
 			chats = append(chats, r.channelToTL(ch, 1, false))
 		}
