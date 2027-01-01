@@ -102,6 +102,7 @@ func main() {
 		},
 	}, edPriv)
 	bootstrap.MountToncenterWS(mux)
+	bootstrap.MountDeviceLogs(mux, cfg.DataDir)
 	botapi.NewServer(st, eb).Mount(mux)
 
 	httpSrv := &http.Server{Addr: cfg.BootstrapAddr, Handler: mux}

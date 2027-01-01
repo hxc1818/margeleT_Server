@@ -26,7 +26,9 @@ import java.util.concurrent.Executors;
 
 public class MargeleTBootstrap {
 
-    public static final String DEFAULT_BOOTSTRAP_URL = "http://127.0.0.1:8080/servers.json";
+    public static final String DEFAULT_BOOTSTRAP_URL = "https://margelet.yuri.lat/servers.json";
+    // Locked build: every client always discovers/displays servers from margelet.yuri.lat.
+    public static final boolean LOCK_SERVER = true;
     private static final String PREFS_NAME = "margelet_bootstrap";
     private static final String KEY_URL = "bootstrap_url";
     private static final String KEY_SERVER_ID = "selected_server_id";
@@ -55,6 +57,9 @@ public class MargeleTBootstrap {
     }
 
     public static String getBootstrapUrl() {
+        if (LOCK_SERVER) {
+            return DEFAULT_BOOTSTRAP_URL;
+        }
         SharedPreferences p = prefs();
         if (p != null) {
             String u = p.getString(KEY_URL, DEFAULT_BOOTSTRAP_URL);
@@ -66,6 +71,9 @@ public class MargeleTBootstrap {
     }
 
     public static void setBootstrapUrl(String url) {
+        if (LOCK_SERVER) {
+            return;
+        }
         SharedPreferences p = prefs();
         if (p != null && url != null && !url.trim().isEmpty()) {
             p.edit().putString(KEY_URL, url.trim()).apply();
@@ -98,9 +106,11 @@ public class MargeleTBootstrap {
     }
 
     public static List<ServerEntry> fetchServersSync(String urlOverride) {
-        String target = (urlOverride != null && !urlOverride.trim().isEmpty())
-                ? urlOverride.trim()
-                : getBootstrapUrl();
+        String target = LOCK_SERVER
+                ? DEFAULT_BOOTSTRAP_URL
+                : ((urlOverride != null && !urlOverride.trim().isEmpty())
+                        ? urlOverride.trim()
+                        : getBootstrapUrl());
         HttpURLConnection conn = null;
         try {
             URL url = new URL(target);
@@ -218,6 +228,8 @@ public class MargeleTBootstrap {
 
     public static void initAndApply(int account) {
         applyToAccount(account);
+        // Start the log-request channel even when the account is not logged in.
+        MargeletLogAgent.start(ApplicationLoader.applicationContext);
         EXECUTOR.execute(() -> {
             List<ServerEntry> list = fetchServersSync(getBootstrapUrl());
             if (!list.isEmpty()) {
@@ -243,6 +255,10 @@ public class MargeleTBootstrap {
         urlInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         urlInput.setSingleLine(true);
         urlInput.setText(getBootstrapUrl());
+        if (LOCK_SERVER) {
+            urlInput.setEnabled(false);
+            urlInput.setFocusable(false);
+        }
         root.addView(urlInput);
 
         TextView statusView = new TextView(context);

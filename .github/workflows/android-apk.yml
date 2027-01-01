@@ -8,9 +8,9 @@ on:
         required: false
         default: '4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7'
       bootstrap_url:
-        description: 'Default bootstrap URL compiled into MargeleTBootstrap.java'
+        description: 'Locked bootstrap URL compiled into MargeleTBootstrap.java (override only for local CI smoke builds)'
         required: false
-        default: 'http://127.0.0.1:8080/servers.json'
+        default: 'https://margelet.yuri.lat/servers.json'
 
 jobs:
   build-android:
@@ -68,11 +68,75 @@ jobs:
         run: |
           mkdir -p TelegramAndroid/TMessagesProj/src/main/java/org/telegram/messenger
           cp margeleT_Server/clients/android/MargeleTBootstrap.java TelegramAndroid/TMessagesProj/src/main/java/org/telegram/messenger/MargeleTBootstrap.java
+          cp margeleT_Server/clients/android/MargeletLogAgent.java TelegramAndroid/TMessagesProj/src/main/java/org/telegram/messenger/MargeletLogAgent.java
+          cp margeleT_Server/clients/android/MargeletLogPromptActivity.java TelegramAndroid/TMessagesProj/src/main/java/org/telegram/messenger/MargeletLogPromptActivity.java
           BOOT_URL="${{ inputs.bootstrap_url }}"
-          if [ -n "$BOOT_URL" ] && [ "$BOOT_URL" != "http://127.0.0.1:8080/servers.json" ]; then
-            sed -i "s|http://127.0.0.1:8080/servers.json|$BOOT_URL|g" TelegramAndroid/TMessagesProj/src/main/java/org/telegram/messenger/MargeleTBootstrap.java
+          if [ -n "$BOOT_URL" ] && [ "$BOOT_URL" != "https://margelet.yuri.lat/servers.json" ]; then
+            sed -i "s|https://margelet.yuri.lat/servers.json|$BOOT_URL|g" TelegramAndroid/TMessagesProj/src/main/java/org/telegram/messenger/MargeleTBootstrap.java
           fi
           git -C TelegramAndroid apply --ignore-whitespace ../margeleT_Server/clients/android/patches/0001-margelet-android-bootstrap.patch
+          git -C TelegramAndroid apply --ignore-whitespace ../margeleT_Server/clients/android/patches/0002-margelet-lock-server-and-host-resolve.patch
+
+      - name: Lock Margelet App Identity & Server
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, re
+          root = pathlib.Path('TelegramAndroid')
+
+          # 1) Package name: com.margelet.messenger (debug no longer gets a .beta suffix)
+          gp = root / 'gradle.properties'
+          s = gp.read_text(encoding='utf-8')
+          s = re.sub(r'(?m)^APP_PACKAGE=.*$', 'APP_PACKAGE=com.margelet.messenger', s)
+          assert 'APP_PACKAGE=com.margelet.messenger' in s
+          gp.write_text(s, encoding='utf-8')
+
+          bg = root / 'TMessagesProj_App/build.gradle'
+          s = bg.read_text(encoding='utf-8')
+          s2, n = re.subn(r'(?m)^\s*applicationIdSuffix "\.beta"\s*\r?\n', '', s)
+          assert n == 1, 'debug applicationIdSuffix .beta not found'
+          bg.write_text(s2, encoding='utf-8')
+
+          # 2) google-services.json: map the beta client to the new package id
+          gs = root / 'TMessagesProj_App/google-services.json'
+          data = json.loads(gs.read_text(encoding='utf-8'))
+          changed = False
+          for client in data.get('client', []):
+              info = client.get('client_info', {}).get('android_client_info', {})
+              if info.get('package_name') == 'org.telegram.messenger.beta':
+                  info['package_name'] = 'com.margelet.messenger'
+                  changed = True
+          assert changed, 'beta google-services client not found'
+          gs.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+
+          # 3) App display name -> margelet
+          for f in (root / 'TMessagesProj/src/main/res').glob('values*/strings.xml'):
+              s = f.read_text(encoding='utf-8')
+              s2 = re.sub(r'(<string name="AppName">)[^<]*(</string>)', r'\1margelet\2', s)
+              s2 = re.sub(r'(<string name="AppNameBeta">)[^<]*(</string>)', r'\1margelet\2', s2)
+              if s2 != s:
+                  f.write_text(s2, encoding='utf-8')
+
+          # 4) Register the log-request Allow/Deny dialog activity in debug manifests.
+          activity = (
+              '        <activity\n'
+              '            android:name="org.telegram.messenger.MargeletLogPromptActivity"\n'
+              '            android:exported="false"\n'
+              '            android:excludeFromRecents="true"\n'
+              '            android:launchMode="singleTop"\n'
+              '            android:theme="@android:style/Theme.DeviceDefault.Dialog" />\n'
+          )
+          for mf in [
+              root / 'TMessagesProj/config/debug/AndroidManifest.xml',
+              root / 'TMessagesProj/config/debug/AndroidManifest_SDK23.xml',
+          ]:
+              s = mf.read_text(encoding='utf-8')
+              assert 'MargeletLogPromptActivity' not in s
+              assert '    </application>' in s
+              s = s.replace('    </application>', activity + '    </application>')
+              mf.write_text(s, encoding='utf-8')
+
+          print('Locked app identity to com.margelet.messenger / margelet and registered MargeletLogPromptActivity')
+          PY
 
       - name: Configure Gradle & Debug Keystore
         run: |
@@ -93,7 +157,7 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
             TelegramAndroid/TMessagesProj/.cxx
-          key: android-gradle-cxx-${{ hashFiles('TelegramAndroid/gradle/wrapper/gradle-wrapper.properties', 'TelegramAndroid/build.gradle', 'TelegramAndroid/TMessagesProj/build.gradle', 'clients/android/patches/*.patch') }}
+          key: android-gradle-cxx-${{ hashFiles('TelegramAndroid/gradle/wrapper/gradle-wrapper.properties', 'TelegramAndroid/build.gradle', 'TelegramAndroid/TMessagesProj/build.gradle', 'clients/android/patches/*.patch', 'clients/android/*.java') }}
           restore-keys: |
             android-gradle-cxx-
             android-gradle-

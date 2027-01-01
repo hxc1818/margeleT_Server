@@ -1,4 +1,7 @@
-# Telegram Android (`DrKLO/Telegram`) Adaptation Guide (Layer 237)
+# Margelet Android (`DrKLO/Telegram`) Adaptation Guide (Layer 237)
+
+> The Android APK built by `.github/workflows/android-apk.yml` is locked to `https://margelet.yuri.lat/servers.json` (built-in DC addresses also point to `margelet.yuri.lat:10443`), uses display name **margelet**, and package id **com.margelet.messenger**. After connecting to the server (even before login), the client long-polls `/margelet/log/poll` and shows an Allow/Deny dialog when the server requests diagnostic log upload.
+
 
 > Priority: Windows Desktop (`clients/tdesktop`) is the primary adapted client; this Android guide provides the corresponding native `tgnet` + FCM push patch blueprint.
 

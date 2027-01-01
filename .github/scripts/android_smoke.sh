@@ -35,7 +35,7 @@ echo "Installing $APK"
 adb install -r -g "$APK"
 adb logcat -c
 
-adb shell monkey -p org.telegram.messenger.beta -c android.intent.category.LAUNCHER 1
+adb shell monkey -p com.margelet.messenger -c android.intent.category.LAUNCHER 1
 sleep 12
 
 python3 - <<'PY'
@@ -100,7 +100,7 @@ def log_nodes(tag, nodes):
             print(f"  [{n['cls']}] text={n['text']!r} desc={n['desc']!r} @({n['cx']},{n['cy']})")
 
 def check_alive(tag):
-    pid = adb("shell", "pidof", "org.telegram.messenger.beta").stdout.strip()
+    pid = adb("shell", "pidof", "com.margelet.messenger").stdout.strip()
     print(f"[{tag}] pid={pid!r}")
     return bool(pid)
 
@@ -249,9 +249,9 @@ log_nodes("main_screen_first", nodes)
 
 # 7. Force-stop and relaunch to catch relaunch crashes
 print("=== Force-stopping and relaunching ===")
-adb("shell", "am", "force-stop", "org.telegram.messenger.beta")
+adb("shell", "am", "force-stop", "com.margelet.messenger")
 time.sleep(2)
-adb("shell", "monkey", "-p", "org.telegram.messenger.beta", "-c", "android.intent.category.LAUNCHER", "1")
+adb("shell", "monkey", "-p", "com.margelet.messenger", "-c", "android.intent.category.LAUNCHER", "1")
 time.sleep(10)
 check_alive("after_relaunch")
 snap("after_relaunch")
