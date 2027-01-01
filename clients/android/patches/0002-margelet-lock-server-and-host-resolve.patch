@@ -89,8 +89,22 @@ index fe6dd99..833048d 100644
              datacenters[3] = datacenter;
          }
      }
+diff --git a/TMessagesProj/jni/tgnet/Handshake.cpp b/TMessagesProj/jni/tgnet/Handshake.cpp
+index d88c93d..8403755 100644
+--- a/TMessagesProj/jni/tgnet/Handshake.cpp
++++ b/TMessagesProj/jni/tgnet/Handshake.cpp
+@@ -74,6 +74,9 @@ void Handshake::beginHandshake(bool reconnect) {
+         connection->suspendConnection();
+         connection->connect();
+     }
++    // Margelet: a fresh handshake must send exactly one req_pq_multi even after
++    // suspendConnection() fired onHandshakeConnectionClosed() and set needResendData.
++    needResendData = false;
+ 
+     auto request = new TL_req_pq_multi();
+     request->nonce = std::make_unique<ByteArray>(16);
 diff --git a/TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java b/TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java
-index 4df6012..8eb94c0 100644
+index 4df6012..9c0ac77 100644
 --- a/TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java
 +++ b/TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java
 @@ -908,6 +908,9 @@ public class ConnectionsManager extends BaseController {
@@ -103,3 +117,27 @@ index 4df6012..8eb94c0 100644
          Utilities.globalQueue.postRunnable(() -> {
              boolean networkOnline = ApplicationLoader.isNetworkOnline();
              Utilities.stageQueue.postRunnable(() -> {
+@@ -1201,6 +1204,23 @@ public class ConnectionsManager extends BaseController {
+         }
+ 
+         protected ResolvedDomain doInBackground(Void... voids) {
++            if (org.telegram.messenger.MargeleTBootstrap.LOCK_SERVER) {
++                try {
++                    java.net.InetAddress[] resolved = java.net.InetAddress.getAllByName(currentHostName);
++                    ArrayList<String> v4 = new ArrayList<>();
++                    for (java.net.InetAddress addr : resolved) {
++                        if (addr instanceof java.net.Inet4Address) {
++                            v4.add(addr.getHostAddress());
++                        }
++                    }
++                    if (!v4.isEmpty()) {
++                        return new ResolvedDomain(v4, SystemClock.elapsedRealtime());
++                    }
++                } catch (Throwable e) {
++                    FileLog.e(e, false);
++                }
++                return null;
++            }
+             ByteArrayOutputStream outbuf = null;
+             InputStream httpConnectionStream = null;
+             boolean done = false;
