@@ -51,3 +51,16 @@ go test -v -count=1 ./...
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible API endpoint |
 | `OPENAI_API_KEY` | *(empty -> offline fallback)* | API key for translation/AI compose/audio transcription |
 | `OPENAI_MODEL` | `gpt-4o-mini` | Chat completion model name |
+| `MARGELET_ADMIN_TOKEN` | generated in `<DataDir>/admin_token.txt` | Token for `/margelet/admin/*` device log request endpoints |
+
+## Device Diagnostic Log Requests (Even Before Login)
+
+Android clients built with the Margelet patch keep a background long-poll channel to `/margelet/log/poll` as soon as the app initializes, even on the login screen with no account signed in.
+
+- Admin/device APIs (require `X-Margelet-Admin-Token` or `?token=`):
+  - `GET /margelet/admin/devices` — list polling devices and their online state
+  - `POST /margelet/admin/request-logs?device=<id>&message=...` — ask one device (or `device=all`) to upload logs
+  - `GET /margelet/admin/requests` — request statuses (`pending`, `delivered`, `approved`, `uploaded`, `denied`)
+- On the device, the request opens an **允许 / 拒绝** dialog. Allow uploads a bundle (logcat for the process, device/app info, small app log files) to `/margelet/log/upload`; Deny posts `/margelet/log/decision?allow=0`.
+- Uploaded logs are stored under `<MARGELET_DATA_DIR>/device-logs/<device-id>/`.
+- The OTP web panel (`/otp/`) includes a **设备日志请求** section that lists connected devices and provides a one-click **请求日志** button (it reads the local admin token automatically).
